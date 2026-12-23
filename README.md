@@ -68,29 +68,65 @@ Then say "Hey Siri, launch wind".
 
 ## Deploy
 
-These steps run it as a systemd service behind an existing Apache site with HTTPS. The files in `deploy/` assume the user `mikebannister` and the folder `~/code/pg-wx-mcp`.
+Every pull request and every push to `main` runs the tests. When they pass on `main`, GitHub Actions deploys to the server. The workflow is `.github/workflows/ci.yml`.
 
-As the normal user, with [uv](https://docs.astral.sh/uv/) installed:
+The deploy key can only run `/usr/local/sbin/deploy-pg-wx-mcp`. That script updates to the latest `main`, syncs packages, restarts the service and checks that it answers. If a step fails, it goes back to the previous commit and the job fails. It keeps going if the connection drops, and it leaves a log in `/var/log/pg-wx-deploy`.
+
+To undo a change, revert it on GitHub and merge the revert. Don't force-push `main`, because the script only fast-forwards.
+
+### What runs where
+
+- `pg-wx-deploy` owns the app in `/srv/pg-wx-mcp` and its Python in `/opt/pg-wx-mcp/python`. Its only `sudo` right is restarting the service.
+- `pg-wx` runs the service. It can read the app but not change it.
+- `/usr/local/bin/uv` should be the same version as in the workflow. Update both together.
+- The GitHub environment `production` holds `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY` and `DEPLOY_KNOWN_HOSTS`, and only accepts the `main` branch.
+
+Merging does not update the installed copies of the files in `deploy/`. After changing one, install it by hand with the matching command below.
+
+### Set up a server
+
+This assumes an existing Apache site with HTTPS, and [uv](https://docs.astral.sh/uv/) already downloaded to `~/.local/bin`. Run it from a folder holding the files in `deploy/`.
+
+Create the users and folders. Root owns the deploy user's home folder, so a deploy can't change what its own key is allowed to do.
 
 ```sh
-git clone https://github.com/mikebannis/pg-wx-mcp.git ~/code/pg-wx-mcp
-cd ~/code/pg-wx-mcp
-uv sync --no-dev --python 3.12
+sudo adduser --system --group --no-create-home --home /nonexistent pg-wx
+sudo adduser --disabled-password --gecos "" --no-create-home --home /home/pg-wx-deploy --shell /bin/sh pg-wx-deploy
+sudo install -d -o root -g root -m 755 /home/pg-wx-deploy /home/pg-wx-deploy/.ssh
+sudo install -d -o pg-wx-deploy -g pg-wx-deploy -m 755 /srv/pg-wx-mcp /opt/pg-wx-mcp /var/cache/pg-wx-deploy
+sudo install -d -o pg-wx-deploy -g pg-wx-deploy -m 750 /var/log/pg-wx-deploy
+```
+
+Install the app:
+
+```sh
+sudo install -o root -g root -m 755 ~/.local/bin/uv /usr/local/bin/uv
+sudo -u pg-wx-deploy -H git clone https://github.com/mikebannis/pg-wx-mcp.git /srv/pg-wx-mcp
+sudo -u pg-wx-deploy -H env UV_PYTHON_INSTALL_DIR=/opt/pg-wx-mcp/python UV_PYTHON_PREFERENCE=only-managed UV_CACHE_DIR=/var/cache/pg-wx-deploy sh -c 'cd /srv/pg-wx-mcp && /usr/local/bin/uv sync --locked --no-dev --python 3.12'
+```
+
+Install the deploy script, its `sudo` rule and the public half of the deploy key:
+
+```sh
+sudo install -o root -g root -m 755 deploy-pg-wx-mcp /usr/local/sbin/deploy-pg-wx-mcp
+sudo visudo -cf sudoers-pg-wx-deploy && sudo install -o root -g root -m 440 sudoers-pg-wx-deploy /etc/sudoers.d/pg-wx-deploy
+echo 'restrict,command="/usr/local/sbin/deploy-pg-wx-mcp" ssh-ed25519 PUBLIC_KEY pg-wx-mcp-github-actions' | sudo tee /home/pg-wx-deploy/.ssh/authorized_keys
 ```
 
 Start the service:
 
 ```sh
-sudo cp deploy/pg-wx-mcp.service /etc/systemd/system/
+sudo install -o root -g root -m 644 pg-wx-mcp.service /etc/systemd/system/pg-wx-mcp.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now pg-wx-mcp
+sudo systemctl enable pg-wx-mcp
+sudo systemctl restart pg-wx-mcp
 curl 'http://127.0.0.1:8787/pg-wx-mcp/flyable?site=lookout-golden'
 ```
 
 Connect Apache. Restart only if `configtest` says `Syntax OK`:
 
 ```sh
-sudo cp deploy/apache-pg-wx-mcp.conf /etc/apache2/conf-available/pg-wx-mcp.conf
+sudo cp apache-pg-wx-mcp.conf /etc/apache2/conf-available/pg-wx-mcp.conf
 sudo a2enmod proxy proxy_http
 sudo a2enconf pg-wx-mcp
 sudo apache2ctl configtest
@@ -98,5 +134,3 @@ sudo systemctl restart apache2
 ```
 
 To undo the Apache part, run `sudo a2disconf pg-wx-mcp` and `sudo systemctl reload apache2`.
-
-To update later, run `git pull`, `uv sync --no-dev --python 3.12` and `sudo systemctl restart pg-wx-mcp`.

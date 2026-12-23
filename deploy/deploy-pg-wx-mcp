@@ -1,0 +1,101 @@
+#!/bin/bash
+# Deploys the latest main to this server, or puts the previous version back.
+#
+# This is a reference copy. The live one is /usr/local/sbin/deploy-pg-wx-mcp, owned by root, and
+# merging a change here does not update it. It is the forced command for GitHub's deploy key, so it
+# deliberately never looks at its arguments or at SSH_ORIGINAL_COMMAND.
+#
+# Its output appears in a public GitHub Actions log. Don't print service logs or settings here.
+
+set -u
+umask 022
+export PATH=/usr/local/bin:/usr/bin:/bin
+export UV_PYTHON_INSTALL_DIR=/opt/pg-wx-mcp/python
+export UV_PYTHON_PREFERENCE=only-managed
+export UV_CACHE_DIR=/var/cache/pg-wx-deploy
+
+APP=/srv/pg-wx-mcp
+LOGS=/var/log/pg-wx-deploy
+URL=http://127.0.0.1:8787/pg-wx-mcp
+
+sync_packages() {
+    timeout 300 uv sync --locked --no-dev --python 3.12
+}
+
+restart() {
+    # Must match the sudoers rule exactly.
+    sudo -n /bin/systemctl restart pg-wx-mcp
+}
+
+responding() {
+    systemctl is-active --quiet pg-wx-mcp || return 1
+    # Neither request makes the app contact Open-Meteo, so an outage there can't fail a deploy.
+    # Asking without a site gets a fixed reply, and listing tools shows that MCP works.
+    curl -s -m 5 "$URL/flyable" | grep -q "I need a site" || return 1
+    curl -s -m 5 "$URL/mcp" \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json, text/event-stream" \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -q '"get_flyable_days"'
+}
+
+healthy() {
+    for _ in $(seq 30); do
+        # Check twice, so an app that answers once and then crashes doesn't pass.
+        if responding && sleep 3 && responding; then
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+deploy() {
+    exec 9> "$LOGS/lock"
+    if ! flock -w 600 9; then
+        echo "Another deploy is still running. Nothing changed."
+        return 1
+    fi
+    cd "$APP" || return 1
+
+    local previous target
+    previous=$(git rev-parse HEAD) || return 1
+    echo "Current commit: $previous"
+
+    # Until the merge succeeds the live files are untouched, so there is nothing to roll back.
+    if ! timeout 120 git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main; then
+        echo "FAILED: could not fetch from GitHub. Nothing changed."
+        return 1
+    fi
+    target=$(git rev-parse origin/main) || return 1
+    if ! git merge --quiet --ff-only origin/main; then
+        echo "FAILED: could not fast-forward to $target. Nothing changed."
+        return 1
+    fi
+
+    echo "Deploying: $target"
+    if sync_packages && restart && healthy; then
+        echo "Deployed $target"
+        return 0
+    fi
+
+    echo "FAILED: going back to $previous"
+    if git reset --quiet --hard "$previous" && sync_packages && restart && healthy; then
+        echo "Rolled back. The previous version is running."
+    else
+        echo "ROLLBACK FAILED. The service needs attention on the server."
+    fi
+    return 1
+}
+
+find "$LOGS" -name '*.log' -mtime +90 -delete
+log=$(mktemp "$LOGS/$(date +%Y%m%d-%H%M%S)-XXXX.log") || exit 1
+
+# Work in the background and write only to a file. If the SSH connection drops partway, the deploy
+# still finishes or rolls back instead of dying in between.
+(
+    trap '' HUP PIPE
+    deploy
+) > "$log" 2>&1 < /dev/null &
+worker=$!
+tail -n +1 -f --pid="$worker" "$log"
+wait "$worker"
