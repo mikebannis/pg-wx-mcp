@@ -1,0 +1,141 @@
+"""Web app exposing the launch wind forecast two ways.
+
+- `/pg-wx-mcp/mcp`: an MCP server (streamable HTTP) for Claude and other assistants.
+- `/pg-wx-mcp/wind`: plain text for a Siri Shortcut to speak, or JSON with `format=json`.
+
+Both call the same `Forecaster`, so they share its cache and always agree. Paths include the
+public prefix, so a reverse proxy can pass them through unchanged.
+
+Environment variables: `PG_WX_HOST` and `PG_WX_PORT` set the listening address, and
+`PG_WX_ALLOWED_HOSTS` is a comma-separated list of public hostnames allowed to reach MCP.
+"""
+
+import os
+import time
+from collections import deque
+from dataclasses import asdict
+
+import uvicorn
+from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
+from starlette.requests import Request
+from starlette.responses import JSONResponse, PlainTextResponse, Response
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from forecast import Forecaster, ForecastError, WindReport
+
+PREFIX = "/pg-wx-mcp"
+REQUESTS_PER_MINUTE = 60
+
+forecaster = Forecaster()
+mcp = MCPServer(
+    "pg-wx-mcp",
+    instructions="Forecast wind for the Lookout Mountain paragliding launch in Golden, Colorado.",
+)
+
+
+@mcp.tool()
+async def get_launch_wind(date: str | None = None) -> WindReport:
+    """Get the noon wind forecast for the Lookout Mountain paragliding launch (about 6800 ft MSL).
+
+    Compares the HRRR and RRFS models. Each has surface wind and gust, wind at launch altitude, and
+    winds aloft at 8000, 10000 and 12000 ft. Directions are where the wind blows from. "Surface" is
+    10 m above the model's smoothed ground, hundreds of feet below launch (see its altitude_ft).
+    None of these show thermals or upslope flow on launch.
+
+    :param date: YYYY-MM-DD, "today" or "tomorrow". Omit for today, or tomorrow after sunset.
+    :return: Wind from each model, plus a plain-language summary.
+    """
+    try:
+        return await forecaster.report(date)
+    except ForecastError as error:
+        raise ToolError(str(error)) from error
+
+
+@mcp.custom_route(f"{PREFIX}/wind", methods=["GET"])
+async def wind(request: Request) -> Response:
+    """Serve the forecast over plain HTTP.
+
+    :param request: Request with optional `date` and `format` query parameters.
+    :return: Spoken-style text, or JSON when `format=json`.
+    """
+    as_json = request.query_params.get("format") == "json"
+    try:
+        report = await forecaster.report(request.query_params.get("date"))
+    except ForecastError as error:
+        # The message is still speakable, so Siri reads out the problem instead of failing.
+        if as_json:
+            return JSONResponse({"error": str(error)}, status_code=400)
+        return PlainTextResponse(str(error), status_code=400)
+    return JSONResponse(asdict(report)) if as_json else PlainTextResponse(report.summary)
+
+
+class RateLimit:
+    """ASGI middleware capping requests per client address."""
+
+    def __init__(self, app: ASGIApp, per_minute: int = REQUESTS_PER_MINUTE):
+        """Wrap an app.
+
+        :param app: App to protect.
+        :param per_minute: Requests allowed per client in any 60 seconds.
+        """
+        self.app = app
+        self.per_minute = per_minute
+        self.hits: dict[str, deque[float]] = {}
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        """Handle one ASGI event stream.
+
+        :param scope: ASGI connection scope.
+        :param receive: ASGI receive callable.
+        :param send: ASGI send callable.
+        """
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        now = time.monotonic()
+        # Forget idle clients so the table can't grow without bound.
+        self.hits = {ip: hits for ip, hits in self.hits.items() if now - hits[-1] < 60}
+        client = scope["client"][0] if scope.get("client") else "unknown"
+        hits = self.hits.setdefault(client, deque())
+        while hits and now - hits[0] >= 60:
+            hits.popleft()
+        if len(hits) >= self.per_minute:
+            response = PlainTextResponse("Too many requests. Try again in a minute.", 429)
+            await response(scope, receive, send)
+            return
+        hits.append(now)
+        await self.app(scope, receive, send)
+
+
+def create_app() -> ASGIApp:
+    """Build the ASGI app.
+
+    :return: App serving MCP and plain HTTP.
+    """
+    extra = [h.strip() for h in os.environ.get("PG_WX_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    # MCP checks the Host header so a malicious web page can't reach a server on localhost
+    # through DNS tricks. Public hostnames therefore have to be listed explicitly.
+    allowed = ["127.0.0.1:*", "localhost:*", *extra]
+    app = mcp.streamable_http_app(
+        streamable_http_path=f"{PREFIX}/mcp",
+        # The tool keeps nothing between calls, so skip sessions: restarts never strand a client.
+        stateless_http=True,
+        json_response=True,
+        transport_security=TransportSecuritySettings(allowed_hosts=allowed),
+    )
+    app.add_middleware(RateLimit)
+    return app
+
+
+if __name__ == "__main__":
+    # Localhost only by default. Set PG_WX_HOST=0.0.0.0 to reach it from a phone on the same Wi-Fi.
+    uvicorn.run(
+        create_app(),
+        host=os.environ.get("PG_WX_HOST", "127.0.0.1"),
+        port=int(os.environ.get("PG_WX_PORT", "8787")),
+        # By default uvicorn waits without limit for open connections to finish on Ctrl+C.
+        timeout_graceful_shutdown=1,
+    )

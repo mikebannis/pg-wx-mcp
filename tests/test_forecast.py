@@ -1,0 +1,207 @@
+"""Tests for the forecast logic, using saved Open-Meteo responses from 2026-12-23."""
+
+import asyncio
+import copy
+import json
+from datetime import date, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+
+from forecast import (
+    MODELS, Forecaster, ForecastError, Level, ModelWind, Wind, build_profile, choose_day, compass_name,
+    describe_model, describe_overall, interpolate,
+)
+
+DENVER = ZoneInfo("America/Denver")
+MORNING = datetime(2026, 12, 23, 9, 0, tzinfo=DENVER)
+SUNSET = datetime(2026, 12, 23, 16, 40, tzinfo=DENVER)
+FIXTURES = {
+    model: json.loads((Path(__file__).parent / "fixtures" / f"{model}.json").read_text())
+    for model in MODELS.values()
+}
+# The saved responses predate gusts, so add a recognizable value for the hour the tests check.
+for _fixture in FIXTURES.values():
+    _hourly = _fixture["hourly"]
+    _hourly["wind_gusts_10m"] = [
+        25.1 if t == "2026-12-24T12:00" else 1.0 for t in _hourly["time"]
+    ]
+
+
+def model_wind(launch, surface=None, gust=None) -> ModelWind:
+    """Build a model's answer from (degrees, mph) pairs.
+
+    :param launch: Wind at 6800 ft.
+    :param surface: Surface wind, if any.
+    :param gust: Surface gust in mph, if any.
+    :return: The model's answer.
+    """
+    return ModelWind(
+        "M",
+        Wind(launch[0], "", launch[1], 6800),
+        Wind(surface[0], "", surface[1], 6000) if surface else None,
+        gust,
+    )
+
+
+def make_forecaster(down=(), calls=None) -> Forecaster:
+    """Build a forecaster that reads fixtures instead of the network.
+
+    :param down: Model identifiers that should fail.
+    :param calls: Optional list that collects each requested URL.
+    :return: The forecaster.
+    """
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append(str(request.url))
+        if request.url.path.endswith("meta.json"):
+            stamp = int(datetime(2026, 12, 23, 9, tzinfo=DENVER).timestamp())
+            return httpx.Response(200, json={"last_run_initialisation_time": stamp})
+        model = request.url.params["models"]
+        if model in down:
+            return httpx.Response(503)
+        return httpx.Response(200, json=FIXTURES[model])
+
+    return Forecaster(httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+
+def test_default_day_switches_at_sunset():
+    assert choose_day(None, SUNSET.replace(minute=39), SUNSET) == date(2026, 12, 23)
+    assert choose_day(None, SUNSET, SUNSET) == date(2026, 12, 24)
+    assert choose_day(" ", MORNING, SUNSET) == date(2026, 12, 23)
+
+
+def test_explicit_days():
+    evening = SUNSET.replace(hour=20)
+    assert choose_day("today", evening, SUNSET) == date(2026, 12, 23)
+    assert choose_day("Tomorrow", MORNING, SUNSET) == date(2026, 12, 24)
+    assert choose_day("2026-12-25", MORNING, SUNSET) == date(2026, 12, 25)
+
+
+@pytest.mark.parametrize("bad", ["someday", "2026-12-22", "2026-12-28"])
+def test_unusable_days_are_rejected(bad):
+    with pytest.raises(ForecastError):
+        choose_day(bad, MORNING, SUNSET)
+
+
+def test_interpolation_wraps_through_north():
+    wind = interpolate([Level(0, 350, 10), Level(100, 10, 10)], 50)
+    assert min(wind.direction_deg, 360 - wind.direction_deg) == pytest.approx(0, abs=1e-6)
+    assert wind.speed_mph == pytest.approx(9.85, abs=0.01)
+
+
+def test_interpolation_outside_profile():
+    levels = [Level(100, 90, 5), Level(200, 90, 10)]
+    assert interpolate(levels, 50) == levels[0]
+    assert interpolate(levels, 201) is None
+    assert interpolate([], 50) is None
+
+
+def test_compass_names():
+    assert compass_name(359) == "north"
+    assert compass_name(296) == "west-northwest"
+    assert compass_name(296, points=8) == "northwest"
+    assert compass_name(275, points=8) == "west"
+    assert compass_name(350, points=8) == "north"
+
+
+def test_profile_skips_underground_levels():
+    forecast = FIXTURES["ncep_rrfs_conus"]
+    index = forecast["hourly"]["time"].index("2026-12-23T12:00")
+    # The 800 hPa level sits at 1924 m in this hour, inside RRFS's 1941 m terrain.
+    assert forecast["hourly"]["geopotential_height_800hPa"][index] < forecast["elevation"]
+    heights = [level.height_m for level in build_profile(forecast, index)]
+    assert heights[:3] == [1951, 2021, 2170]
+
+
+def test_report_uses_both_models():
+    report = asyncio.run(make_forecaster().report("tomorrow", now=MORNING))
+    hrrr, rrfs = report.winds
+    # At 2073 m, HRRR lies between 800 hPa (297 at 25.0) and 775 hPa (296 at 30.3), and RRFS
+    # between its 80 m wind (273 at 29.8) and 775 hPa (279 at 36.0).
+    assert hrrr.launch == Wind(296, "west-northwest", 28, 6800)
+    assert rrfs.launch == Wind(275, "west", 31, 6800)
+    assert hrrr.surface == Wind(213, "south-southwest", 5, 6014)
+    assert hrrr.surface_gust_mph == 25
+    assert [wind.altitude_ft for wind in hrrr.aloft] == [8000, 10000, 12000]
+    assert report.valid_time == "2026-12-24T12:00:00-07:00"
+    assert report.summary == (
+        "Tomorrow at noon: strong west, gusty."
+        " H-triple-R: surface southwest 5 gusting 25, 6800 northwest 28."
+        " RRFS: surface west 18 gusting 25, 6800 west 31."
+    )
+
+
+def test_hour_beyond_one_models_range():
+    report = asyncio.run(make_forecaster().report("2026-12-25", now=MORNING))
+    assert [wind.launch is not None for wind in report.winds] == [False, True]
+    assert "H-triple-R has no forecast for that time yet." in report.summary
+    assert "Friday at noon" in report.summary
+
+
+def test_one_model_down():
+    report = asyncio.run(make_forecaster(down=["ncep_hrrr_conus"]).report(now=MORNING))
+    assert [wind.launch is not None for wind in report.winds] == [False, True]
+    assert "H-triple-R could not be reached." in report.summary
+
+
+def test_everything_down():
+    with pytest.raises(ForecastError, match="isn't responding"):
+        asyncio.run(make_forecaster(down=MODELS.values()).report(now=MORNING))
+
+
+def test_repeat_requests_use_cache():
+    calls = []
+
+    async def ask_three_times():
+        forecaster = make_forecaster(calls=calls)
+        await asyncio.gather(*(forecaster.report(now=MORNING) for _ in range(3)))
+
+    asyncio.run(ask_three_times())
+    assert len(calls) == 4  # One forecast and one metadata request per model.
+
+
+def test_calm_wind_has_no_direction_in_summary():
+    calm = copy.deepcopy(FIXTURES["ncep_hrrr_conus"])
+    for key, values in calm["hourly"].items():
+        if key.startswith("wind_speed"):
+            calm["hourly"][key] = [0 for _ in values]
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=calm))
+    forecaster = Forecaster(httpx.AsyncClient(transport=transport))
+    assert "H-triple-R: surface calm gusting 1, 6800 calm." in asyncio.run(forecaster.report(now=MORNING)).summary
+
+
+@pytest.mark.parametrize(
+    ("winds", "expected"),
+    [
+        ([(90, 6), (90, 6)], "light east"),
+        ([(90, 7), (90, 7)], "medium east"),
+        ([(90, 15), (90, 15)], "medium east"),
+        ([(90, 16), (90, 16)], "strong east"),
+        ([(90, 5), (270, 21)], "strong west"),
+        ([(270, 21), (90, 5)], "strong west"),
+        ([(90, 0), (270, 0)], "calm"),
+        ([], None),
+    ],
+)
+def test_overall_phrase(winds, expected):
+    models = [model_wind(launch) for launch in winds]
+    assert describe_overall([*models, ModelWind("X")]) == expected
+
+
+def test_model_phrase():
+    full = model_wind((315, 16), surface=(300, 7), gust=10)
+    assert describe_model(full) == "surface northwest 7 gusting 10, 6800 northwest 16"
+    steady = model_wind((315, 16), surface=(300, 7), gust=7)
+    assert describe_model(steady) == "surface northwest 7, 6800 northwest 16"
+    assert describe_model(model_wind((315, 16))) == "6800 northwest 16"
+
+
+def test_gusty_compares_gust_with_surface_wind():
+    steady = model_wind((360, 5), surface=(360, 10), gust=17)
+    gusty = model_wind((360, 28), surface=(210, 5), gust=13)
+    assert describe_overall([steady]) == "light north"
+    assert describe_overall([steady, gusty]) == "strong north, gusty"

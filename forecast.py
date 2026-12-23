@@ -1,0 +1,495 @@
+"""Wind at a fixed altitude above a launch, from the HRRR and RRFS models.
+
+Data comes from Open-Meteo, which serves both models as JSON. The flow for one request is:
+
+1. Fetch a few days of hourly wind for each model (cached briefly).
+2. Pick the day: the one asked for, else today, else tomorrow once the sun has set at launch.
+3. For each model, build a vertical wind profile at the target hour and interpolate to the
+   target altitude.
+4. Return a `WindReport`, which carries both the numbers and a sentence suitable for speech.
+
+A model that fails or doesn't reach the requested hour is reported as unavailable, so one bad
+model never hides the other.
+"""
+
+import asyncio
+import math
+import time
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from typing import NamedTuple
+from zoneinfo import ZoneInfo
+
+import httpx
+
+FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+META_URL = "https://api.open-meteo.com/data/{model}/static/meta.json"
+MODELS = {"HRRR": "ncep_hrrr_conus", "RRFS": "ncep_rrfs_conus"}
+PRESSURE_LEVELS_HPA = (
+    1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 725, 700, 650, 600,
+)
+# How to say model names that a speech engine would otherwise mangle.
+SPOKEN_NAMES = {"HRRR": "H-triple-R"}
+SURFACE_HEIGHTS_M = (10, 80)
+GUSTY_SPREAD_MPH = 7
+ALOFT_ALTITUDES_FT = (8000, 10000, 12000)
+FORECAST_DAYS = 5
+CACHE_SECONDS = 600
+TIMEOUT_SECONDS = 15
+FEET_PER_METER = 3.28084
+COMPASS = (
+    "north", "north-northeast", "northeast", "east-northeast",
+    "east", "east-southeast", "southeast", "south-southeast",
+    "south", "south-southwest", "southwest", "west-southwest",
+    "west", "west-northwest", "northwest", "north-northwest",
+)
+
+
+class ForecastError(Exception):
+    """A problem whose message is safe and useful to show to the user."""
+
+
+@dataclass(frozen=True)
+class Site:
+    """A launch and the question we ask about it.
+
+    :param name: Human-readable launch name.
+    :param latitude: Launch latitude in degrees.
+    :param longitude: Launch longitude in degrees.
+    :param timezone: IANA timezone of the launch.
+    :param altitude_ft: Altitude above sea level to report wind at.
+    :param hour: Local hour (0-23) to report wind for.
+    """
+
+    name: str
+    latitude: float
+    longitude: float
+    timezone: str
+    altitude_ft: int
+    hour: int
+
+
+LOOKOUT = Site("Lookout Mountain", 39.746229, -105.240379, "America/Denver", 6800, 12)
+
+
+class Level(NamedTuple):
+    """Wind at one height in a model's vertical profile.
+
+    :param height_m: Height above sea level in meters.
+    :param direction_deg: Direction the wind blows from, in degrees.
+    :param speed_mph: Wind speed in mph.
+    """
+
+    height_m: float
+    direction_deg: float
+    speed_mph: float
+
+
+@dataclass(frozen=True)
+class ModelData:
+    """Raw data fetched for one model.
+
+    :param forecast: Decoded Open-Meteo forecast response.
+    :param latest_run: Start time of the model's newest run, or None if unknown.
+    """
+
+    forecast: dict
+    latest_run: datetime | None
+
+
+@dataclass(frozen=True)
+class Wind:
+    """Wind at one height, rounded for display.
+
+    :param direction_deg: Direction the wind blows from (1-360).
+    :param direction: Compass name of the direction.
+    :param speed_mph: Wind speed in mph.
+    :param altitude_ft: Altitude above sea level in feet.
+    """
+
+    direction_deg: int
+    direction: str
+    speed_mph: int
+    altitude_ft: int
+
+
+@dataclass(frozen=True)
+class ModelWind:
+    """One model's answer.
+
+    :param model: Model name, such as "HRRR".
+    :param launch: Wind at the site's altitude, or None if the model has no forecast.
+    :param surface: Wind 10 m above the model's own ground, which is usually well below launch.
+    :param surface_gust_mph: Gust at the same height as `surface`, in mph.
+    :param aloft: Winds at higher altitudes, lowest first.
+    :param latest_run: ISO local time of the newest run on the server, if known.
+    :param problem: Why there is no forecast, if there isn't one.
+    """
+
+    model: str
+    launch: Wind | None = None
+    surface: Wind | None = None
+    surface_gust_mph: int | None = None
+    aloft: list[Wind] = field(default_factory=list)
+    latest_run: str | None = None
+    problem: str | None = None
+
+
+@dataclass(frozen=True)
+class WindReport:
+    """The full answer for one site and day.
+
+    :param summary: Plain sentences suitable for reading aloud.
+    :param site: Launch name.
+    :param valid_time: ISO local time the forecast is for.
+    :param altitude_ft: Altitude above sea level in feet.
+    :param winds: One entry per model.
+    """
+
+    summary: str
+    site: str
+    valid_time: str
+    altitude_ft: int
+    winds: list[ModelWind] = field(default_factory=list)
+
+
+def compass_name(degrees: float, points: int = 16) -> str:
+    """Name the nearest compass point.
+
+    :param degrees: Direction in degrees.
+    :param points: Compass precision, 8 or 16.
+    :return: Name such as "west-northwest" (16 points) or "northwest" (8 points).
+    """
+    return COMPASS[:: 16 // points][round(degrees * points / 360) % points]
+
+
+def build_profile(forecast: dict, index: int) -> list[Level]:
+    """Collect the above-ground winds for one hour.
+
+    :param forecast: Decoded Open-Meteo forecast response.
+    :param index: Position of the hour in the hourly arrays.
+    :return: Levels sorted by height; empty if the model has no data for the hour.
+    """
+    hourly = forecast["hourly"]
+    ground_m = forecast["elevation"]
+    candidates = [(f"{h}m", ground_m + h) for h in SURFACE_HEIGHTS_M]
+    for pressure in PRESSURE_LEVELS_HPA:
+        height = hourly[f"geopotential_height_{pressure}hPa"][index]
+        # Models still publish numbers for pressure levels that are inside the hill. They are
+        # extrapolated rather than forecast, so drop everything under the lowest real level.
+        if height is not None and height > ground_m + SURFACE_HEIGHTS_M[0]:
+            candidates.append((f"{pressure}hPa", height))
+
+    levels = []
+    for suffix, height in candidates:
+        direction = hourly[f"wind_direction_{suffix}"][index]
+        speed = hourly[f"wind_speed_{suffix}"][index]
+        if direction is not None and speed is not None:
+            levels.append(Level(height, direction, speed))
+    return sorted(levels, key=lambda level: level.height_m)
+
+
+def interpolate(levels: list[Level], height_m: float) -> Level | None:
+    """Estimate the wind at a height from the levels around it.
+
+    :param levels: Profile sorted by height.
+    :param height_m: Target height above sea level in meters.
+    :return: Wind at the target height, or None if the profile doesn't reach it.
+    """
+    if not levels or height_m > levels[-1].height_m:
+        return None
+    # A target at or under the model's lowest level gets the near-surface wind, the closest
+    # thing the model has to an answer there.
+    if height_m <= levels[0].height_m:
+        return levels[0]
+
+    upper_index = next(i for i, level in enumerate(levels) if level.height_m >= height_m)
+    lower, upper = levels[upper_index - 1], levels[upper_index]
+    weight = (height_m - lower.height_m) / (upper.height_m - lower.height_m)
+
+    # Blend east/north components, not angles: averaging 350 and 10 degrees as numbers gives
+    # 180, the exact opposite of the right answer.
+    def blend(component) -> float:
+        low = lower.speed_mph * component(math.radians(lower.direction_deg))
+        high = upper.speed_mph * component(math.radians(upper.direction_deg))
+        return low + weight * (high - low)
+
+    east, north = blend(math.sin), blend(math.cos)
+    return Level(height_m, math.degrees(math.atan2(east, north)) % 360, math.hypot(east, north))
+
+
+def to_wind(level: Level) -> Wind:
+    """Round a profile level for display.
+
+    :param level: Wind at one height.
+    :return: The same wind in feet and whole numbers.
+    """
+    return Wind(
+        direction_deg=round(level.direction_deg) % 360 or 360,
+        direction=compass_name(level.direction_deg),
+        speed_mph=round(level.speed_mph),
+        altitude_ft=round(level.height_m * FEET_PER_METER),
+    )
+
+
+def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> ModelWind:
+    """Turn one model's raw data into an answer.
+
+    :param name: Model name.
+    :param data: Fetched data, or None if the fetch failed.
+    :param site: Launch, altitude and hour of interest.
+    :param day: Local day of interest.
+    :return: The model's winds, with `problem` set if there is no forecast.
+    """
+    if data is None:
+        return ModelWind(name, problem="could not be reached")
+
+    run = data.latest_run.isoformat() if data.latest_run else None
+    no_forecast = ModelWind(name, latest_run=run, problem="has no forecast for that time yet")
+    target = f"{day.isoformat()}T{site.hour:02d}:00"
+    hourly = data.forecast["hourly"]
+    if target not in hourly["time"]:
+        return no_forecast
+    index = hourly["time"].index(target)
+    profile = build_profile(data.forecast, index)
+    launch = interpolate(profile, site.altitude_ft / FEET_PER_METER)
+    if launch is None:
+        return no_forecast
+
+    # The 10 m level can be missing on its own, so check that the lowest level really is it.
+    has_surface = profile[0].height_m == data.forecast["elevation"] + SURFACE_HEIGHTS_M[0]
+    gust = hourly["wind_gusts_10m"][index]
+    aloft = [interpolate(profile, altitude / FEET_PER_METER) for altitude in ALOFT_ALTITUDES_FT]
+    return ModelWind(
+        model=name,
+        launch=to_wind(launch),
+        surface=to_wind(profile[0]) if has_surface else None,
+        surface_gust_mph=None if gust is None else round(gust),
+        aloft=[to_wind(level) for level in aloft if level],
+        latest_run=run,
+    )
+
+
+def choose_day(requested: str | None, now: datetime, sunset: datetime) -> date:
+    """Work out which day the user means.
+
+    :param requested: "today", "tomorrow", a YYYY-MM-DD date, or None/blank for the default.
+    :param now: Current local time at the launch.
+    :param sunset: Today's sunset at the launch.
+    :return: The chosen day.
+    """
+    today = now.date()
+    text = (requested or "").strip().lower()
+    if not text:
+        return today + timedelta(days=1) if now >= sunset else today
+    if text in ("today", "tomorrow"):
+        return today + timedelta(days=text == "tomorrow")
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        raise ForecastError("I need a date like 2027-05-14, or today or tomorrow.") from None
+    if day < today:
+        raise ForecastError("That date is in the past.")
+    if day >= today + timedelta(days=FORECAST_DAYS):
+        raise ForecastError("That's too far out. These models only reach about two to three days.")
+    return day
+
+
+def describe_wind(wind: Wind) -> str:
+    """Phrase one wind briefly.
+
+    :param wind: Wind to describe.
+    :return: 8-point direction and speed, such as "northwest 16", or "calm".
+    """
+    if wind.speed_mph == 0:
+        return "calm"
+    return f"{compass_name(wind.direction_deg, points=8)} {wind.speed_mph}"
+
+
+def describe_overall(winds: list[ModelWind]) -> str | None:
+    """Boil the models down to a phrase such as "strong northwest, gusty".
+
+    :param winds: One entry per model.
+    :return: Strength and 8-point direction at launch altitude, plus "gusty" if any model is, or
+        None if no model has a forecast.
+    """
+    launches = [wind.launch for wind in winds if wind.launch]
+    if not launches:
+        return None
+    # Follow the windiest model rather than an average, so a strong forecast is never hidden by
+    # a mild one.
+    strongest = max(launches, key=lambda wind: wind.speed_mph)
+    speed = strongest.speed_mph
+    if speed == 0:
+        phrase = "calm"
+    else:
+        strength = "light" if speed < 7 else "medium" if speed <= 15 else "strong"
+        phrase = f"{strength} {compass_name(strongest.direction_deg, points=8)}"
+    # Compare the gust with the surface wind, not the launch wind: both are at the same height,
+    # so the gap shows gustiness rather than the change in wind with altitude.
+    gusty = any(
+        wind.surface
+        and wind.surface_gust_mph is not None
+        and wind.surface_gust_mph - wind.surface.speed_mph > GUSTY_SPREAD_MPH
+        for wind in winds
+    )
+    return f"{phrase}, gusty" if gusty else phrase
+
+
+def describe_model(wind: ModelWind) -> str:
+    """Phrase one model's forecast, surface first and then launch altitude.
+
+    :param wind: A model that has a forecast.
+    :return: Phrase such as "surface northwest 7 gusting 10, 6800 northwest 16".
+    """
+    parts = []
+    if wind.surface:
+        surface = f"surface {describe_wind(wind.surface)}"
+        if wind.surface_gust_mph is not None and wind.surface_gust_mph > wind.surface.speed_mph:
+            surface += f" gusting {wind.surface_gust_mph}"
+        parts.append(surface)
+    parts.append(f"{wind.launch.altitude_ft} {describe_wind(wind.launch)}")
+    return ", ".join(parts)
+
+
+def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> str:
+    """Write the spoken answer, kept short because Siri reads all of it.
+
+    :param site: Launch, altitude and hour of interest.
+    :param day: Local day the forecast is for.
+    :param now: Current local time at the launch.
+    :param winds: One entry per model.
+    :return: Plain sentences with no symbols a speech engine would stumble on.
+    """
+    days_out = (day - now.date()).days
+    day_name = {0: "Today", 1: "Tomorrow"}.get(days_out, day.strftime("%A"))
+    hour = "noon" if site.hour == 12 else datetime(2000, 1, 1, site.hour).strftime("%-I %p")
+    # The day stays in because the default switches at sunset, so it isn't always obvious.
+    overall = describe_overall(winds)
+    parts = [f"{day_name} at {hour}: {overall}." if overall else f"{day_name} at {hour}."]
+    for wind in winds:
+        name = SPOKEN_NAMES.get(wind.model, wind.model)
+        if wind.launch is None:
+            parts.append(f"{name} {wind.problem}.")
+        else:
+            parts.append(f"{name}: {describe_model(wind)}.")
+    return " ".join(parts)
+
+
+class Forecaster:
+    """Fetches, caches and answers."""
+
+    def __init__(self, client: httpx.AsyncClient | None = None):
+        """Set up an empty cache.
+
+        :param client: HTTP client to use; a default one is created if omitted.
+        """
+        self._client = client or httpx.AsyncClient(timeout=TIMEOUT_SECONDS)
+        self._cache: dict[tuple[Site, str], tuple[float, ModelData]] = {}
+        self._lock = asyncio.Lock()
+
+    async def _get_json(self, url: str, params: dict | None = None) -> dict:
+        """Fetch and decode one JSON document.
+
+        :param url: Address to fetch.
+        :param params: Query parameters.
+        :return: Decoded body.
+        """
+        response = await self._client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    async def _latest_run(self, model_id: str, timezone: str) -> datetime | None:
+        """Look up when the model's newest run started.
+
+        :param model_id: Open-Meteo model identifier.
+        :param timezone: IANA timezone to express the time in.
+        :return: Run start time, or None if it can't be determined.
+        """
+        # This is the newest run on the server. A forecast hour beyond that run's range is
+        # filled from an earlier, longer run, so treat it as "how current", not provenance.
+        try:
+            meta = await self._get_json(META_URL.format(model=model_id))
+            stamp = meta["last_run_initialisation_time"]
+            return datetime.fromtimestamp(stamp, ZoneInfo(timezone))
+        except (httpx.HTTPError, ValueError, KeyError, TypeError):
+            return None
+
+    async def _fetch(self, site: Site, model_id: str) -> ModelData | None:
+        """Get one model's data, from cache when fresh.
+
+        :param site: Launch to fetch for.
+        :param model_id: Open-Meteo model identifier.
+        :return: Fetched data, or None if Open-Meteo failed.
+        """
+        cached = self._cache.get((site, model_id))
+        if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
+            return cached[1]
+
+        suffixes = [f"{h}m" for h in SURFACE_HEIGHTS_M]
+        suffixes += [f"{p}hPa" for p in PRESSURE_LEVELS_HPA]
+        variables = [f"wind_{kind}_{s}" for s in suffixes for kind in ("speed", "direction")]
+        variables.append("wind_gusts_10m")
+        variables += [f"geopotential_height_{p}hPa" for p in PRESSURE_LEVELS_HPA]
+        params = {
+            "latitude": site.latitude,
+            "longitude": site.longitude,
+            "timezone": site.timezone,
+            "models": model_id,
+            "hourly": ",".join(variables),
+            "daily": "sunset",
+            "wind_speed_unit": "mph",
+            "forecast_days": FORECAST_DAYS,
+            # The default picks a cell of similar elevation, which can be miles from launch.
+            "cell_selection": "nearest",
+            # "nan" turns off Open-Meteo's terrain correction, so `elevation` in the response is
+            # the model's own ground height. The 10 m and 80 m winds are relative to that.
+            "elevation": "nan",
+        }
+        try:
+            forecast, run = await asyncio.gather(
+                self._get_json(FORECAST_URL, params), self._latest_run(model_id, site.timezone)
+            )
+        except (httpx.HTTPError, ValueError):
+            return None
+        data = ModelData(forecast, run)
+        self._cache[(site, model_id)] = (time.monotonic(), data)
+        return data
+
+    async def report(
+        self, requested_day: str | None = None, site: Site = LOOKOUT, now: datetime | None = None
+    ) -> WindReport:
+        """Answer "what's the wind at launch height?" for one day.
+
+        :param requested_day: "today", "tomorrow", YYYY-MM-DD, or None for the default.
+        :param site: Launch, altitude and hour of interest.
+        :param now: Current time, overridable for tests.
+        :return: Winds from every model plus a spoken summary.
+        """
+        now = (now or datetime.now(ZoneInfo(site.timezone))).astimezone(ZoneInfo(site.timezone))
+        # The lock makes simultaneous first requests share one fetch instead of each hitting
+        # Open-Meteo.
+        async with self._lock:
+            fetched = await asyncio.gather(*(self._fetch(site, m) for m in MODELS.values()))
+
+        sunset = None
+        for data in fetched:
+            if data:
+                daily = data.forecast["daily"]
+                sunsets = dict(zip(daily["time"], daily["sunset"]))
+                sunset = sunset or sunsets.get(now.date().isoformat())
+        if sunset is None:
+            raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
+
+        sunset_time = datetime.fromisoformat(sunset).replace(tzinfo=now.tzinfo)
+        day = choose_day(requested_day, now, sunset_time)
+        winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
+        return WindReport(
+            summary=summarize(site, day, now, winds),
+            site=site.name,
+            valid_time=datetime(
+                day.year, day.month, day.day, site.hour, tzinfo=now.tzinfo
+            ).isoformat(),
+            altitude_ft=site.altitude_ft,
+            winds=winds,
+        )
