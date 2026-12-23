@@ -26,6 +26,14 @@ jobs:
           enable-cache: false
       - run: uv sync --locked
       - run: uv run pytest
+      - name: Check that the version was raised
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git fetch --quiet --depth=1 origin "$BASE_REF"
+          git show FETCH_HEAD:pyproject.toml > "$RUNNER_TEMP/base.toml"
+          uv run python .github/check_version.py "$RUNNER_TEMP/base.toml" pyproject.toml
 
   deploy:
     needs: test
