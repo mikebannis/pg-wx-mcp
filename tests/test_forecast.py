@@ -2,6 +2,7 @@
 
 import asyncio
 import copy
+import dataclasses
 import json
 from datetime import date, datetime
 from pathlib import Path
@@ -11,8 +12,8 @@ import httpx
 import pytest
 
 from forecast import (
-    MODELS, Forecaster, ForecastError, Level, ModelWind, Wind, build_profile, choose_day, compass_name,
-    describe_model, describe_overall, interpolate, judge_day,
+    LOOKOUT, MODELS, Forecaster, ForecastError, Level, ModelWind, Wind, build_profile, choose_day,
+    compass_name, describe_model, describe_overall, find_aloft_warning, interpolate, judge_day,
     summarize_outlook,
 )
 
@@ -119,7 +120,7 @@ def test_profile_skips_underground_levels():
 
 
 def test_report_uses_both_models():
-    report = asyncio.run(make_forecaster().report("tomorrow", now=MORNING))
+    report = asyncio.run(make_forecaster().report(LOOKOUT, "tomorrow", now=MORNING))
     hrrr, rrfs = report.winds
     # At 2073 m, HRRR lies between 800 hPa (297 at 25.0) and 775 hPa (296 at 30.3), and RRFS
     # between its 80 m wind (273 at 29.8) and 775 hPa (279 at 36.0).
@@ -127,7 +128,7 @@ def test_report_uses_both_models():
     assert rrfs.launch == Wind(275, "west", 31, 6800)
     assert hrrr.surface == Wind(213, "south-southwest", 5, 6014)
     assert hrrr.surface_gust_mph == 25
-    assert [wind.altitude_ft for wind in hrrr.aloft] == [8000, 10000, 12000]
+    assert [wind.altitude_ft for wind in hrrr.aloft] == [7000, 8000, 9000, 10000, 11000, 12000]
     assert report.valid_time == "2026-12-24T12:00:00-07:00"
     assert report.summary == (
         "Tomorrow at noon: strong west, gusty."
@@ -137,21 +138,21 @@ def test_report_uses_both_models():
 
 
 def test_hour_beyond_one_models_range():
-    report = asyncio.run(make_forecaster().report("2026-12-25", now=MORNING))
+    report = asyncio.run(make_forecaster().report(LOOKOUT, "2026-12-25", now=MORNING))
     assert [wind.launch is not None for wind in report.winds] == [False, True]
     assert "H-triple-R has no forecast for that time yet." in report.summary
     assert "Friday at noon" in report.summary
 
 
 def test_one_model_down():
-    report = asyncio.run(make_forecaster(down=["ncep_hrrr_conus"]).report(now=MORNING))
+    report = asyncio.run(make_forecaster(down=["ncep_hrrr_conus"]).report(LOOKOUT, now=MORNING))
     assert [wind.launch is not None for wind in report.winds] == [False, True]
     assert "H-triple-R could not be reached." in report.summary
 
 
 def test_everything_down():
     with pytest.raises(ForecastError, match="isn't responding"):
-        asyncio.run(make_forecaster(down=MODELS.values()).report(now=MORNING))
+        asyncio.run(make_forecaster(down=MODELS.values()).report(LOOKOUT, now=MORNING))
 
 
 def test_repeat_requests_use_cache():
@@ -159,7 +160,7 @@ def test_repeat_requests_use_cache():
 
     async def ask_three_times():
         forecaster = make_forecaster(calls=calls)
-        await asyncio.gather(*(forecaster.report(now=MORNING) for _ in range(3)))
+        await asyncio.gather(*(forecaster.report(LOOKOUT, now=MORNING) for _ in range(3)))
 
     asyncio.run(ask_three_times())
     assert len(calls) == 4  # One forecast and one metadata request per model.
@@ -172,7 +173,7 @@ def test_calm_wind_has_no_direction_in_summary():
             calm["hourly"][key] = [0 for _ in values]
     transport = httpx.MockTransport(lambda request: httpx.Response(200, json=calm))
     forecaster = Forecaster(httpx.AsyncClient(transport=transport))
-    assert "H-triple-R: surface calm gusting 1, 6800 calm." in asyncio.run(forecaster.report(now=MORNING)).summary
+    assert "H-triple-R: surface calm gusting 1, 6800 calm." in asyncio.run(forecaster.report(LOOKOUT, now=MORNING)).summary
 
 
 @pytest.mark.parametrize(
@@ -221,12 +222,12 @@ NO_DATA = ModelWind("X", problem="has no forecast for that time yet")
 )
 def test_verdict_by_direction(degrees, verdict):
     winds = [model_wind((degrees, 5), surface=(degrees, 5))]
-    assert judge_day(date(2026, 12, 25), winds).verdict == verdict
+    assert judge_day(date(2026, 12, 25), winds, LOOKOUT).verdict == verdict
 
 
 def test_west_wind_aloft_rules_out_a_good_surface_wind():
     winds = [model_wind((270, 20), surface=(90, 5))]
-    assert judge_day(date(2026, 12, 25), winds).verdict == "not flyable"
+    assert judge_day(date(2026, 12, 25), winds, LOOKOUT).verdict == "not flyable"
 
 
 @pytest.mark.parametrize(
@@ -235,7 +236,7 @@ def test_west_wind_aloft_rules_out_a_good_surface_wind():
 )
 def test_verdict_by_sustained_speed(surface, launch, gust, verdict):
     winds = [model_wind((90, launch), surface=(90, surface), gust=gust)]
-    assert judge_day(date(2026, 12, 25), winds).verdict == verdict
+    assert judge_day(date(2026, 12, 25), winds, LOOKOUT).verdict == verdict
 
 
 def outlook_text(*days) -> str:
@@ -244,8 +245,8 @@ def outlook_text(*days) -> str:
     :param days: Model winds for each day.
     :return: Spoken outlook.
     """
-    outlooks = [judge_day(date(2026, 12, 24 + i), list(winds)) for i, winds in enumerate(days)]
-    return summarize_outlook(outlooks, MORNING)
+    outlooks = [judge_day(date(2026, 12, 24 + i), list(winds), LOOKOUT) for i, winds in enumerate(days)]
+    return summarize_outlook(outlooks, MORNING, LOOKOUT)
 
 
 def test_outlook_wording():
@@ -276,7 +277,48 @@ def test_outlook_mentions_strong_wind_at_launch_altitude():
 
 
 def test_outlook_covers_days_until_rrfs_ends():
-    outlook = asyncio.run(make_forecaster().outlook(now=MORNING))
+    outlook = asyncio.run(make_forecaster().outlook(LOOKOUT, now=MORNING))
     assert [day.date for day in outlook.days] == ["2026-12-23", "2026-12-24", "2026-12-25"]
-    after_sunset = asyncio.run(make_forecaster().outlook(now=SUNSET))
+    after_sunset = asyncio.run(make_forecaster().outlook(LOOKOUT, now=SUNSET))
     assert after_sunset.days[0].date == "2026-12-24"
+
+
+def with_aloft(wind, *aloft) -> ModelWind:
+    """Add winds aloft to a model's answer.
+
+    :param wind: The model's answer.
+    :param aloft: (altitude in feet, degrees, mph) for each level.
+    :return: A copy with the winds aloft.
+    """
+    levels = [Wind(degrees, "", speed, altitude) for altitude, degrees, speed in aloft]
+    return dataclasses.replace(wind, aloft=levels)
+
+
+def test_aloft_warning_uses_lowest_altitude_that_qualifies():
+    # 8k is too slow and 9k is not west, so 10k is the first to qualify.
+    wind = with_aloft(GOOD, (8000, 270, 19), (9000, 360, 30), (10000, 270, 21), (12000, 270, 50))
+    assert outlook_text([wind]).endswith("northeast 5 gusting 12, but wind at 10k is west 21.")
+
+
+def test_aloft_warning_looks_across_models():
+    high = with_aloft(GOOD, (10000, 270, 40))
+    low = with_aloft(GOOD, (8000, 225, 20))
+    assert find_aloft_warning([high, low], LOOKOUT).altitude_ft == 8000
+    tied = with_aloft(GOOD, (8000, 315, 25))
+    assert find_aloft_warning([low, tied], LOOKOUT).speed_mph == 25
+
+
+def test_aloft_warning_absent():
+    assert find_aloft_warning([with_aloft(GOOD, (8000, 90, 30)), NO_DATA], LOOKOUT) is None
+    assert "but wind" not in outlook_text([GOOD])
+
+
+def test_aloft_warning_with_disagreement():
+    text = outlook_text([with_aloft(GOOD, (9000, 270, 22)), BAD])
+    assert text.endswith("with west 28 at 6800, but wind at 9k is west 22.")
+
+
+def test_rules_come_from_the_site():
+    west_site = dataclasses.replace(LOOKOUT, good_directions=frozenset({"west"}), max_mph=30)
+    assert judge_day(date(2026, 12, 25), [BAD], west_site).verdict == "flyable"
+    assert judge_day(date(2026, 12, 25), [GOOD], west_site).verdict == "not flyable"

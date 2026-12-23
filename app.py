@@ -1,8 +1,8 @@
 """Web app exposing the launch wind forecast two ways.
 
 - `/pg-wx-mcp/mcp`: an MCP server (streamable HTTP) for Claude and other assistants.
-- `/pg-wx-mcp/wind`: plain text for a Siri Shortcut to speak, or JSON with `format=json`. Lists
-  the flyable days, or details one day when given a `date`.
+- `/pg-wx-mcp/flyable?site=...`: plain text for a Siri Shortcut to speak, or JSON with
+  `format=json`. Lists the flyable days, or details one day when given a `date`.
 
 Both call the same `Forecaster`, so they share its cache and always agree. Paths include the
 public prefix, so a reverse proxy can pass them through unchanged.
@@ -24,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from forecast import Forecaster, ForecastError, Outlook, WindReport
+from forecast import SITES, Forecaster, ForecastError, Outlook, WindReport, find_site
 
 PREFIX = "/pg-wx-mcp"
 REQUESTS_PER_MINUTE = 60
@@ -32,55 +32,60 @@ REQUESTS_PER_MINUTE = 60
 forecaster = Forecaster()
 mcp = MCPServer(
     "pg-wx-mcp",
-    instructions="Forecast wind for the Lookout Mountain paragliding launch in Golden, Colorado.",
+    instructions="Forecast wind for paragliding launches. Sites: "
+    + ", ".join(f"{site.key} ({site.name})" for site in SITES.values()),
 )
 
 
 @mcp.tool()
-async def get_launch_wind(date: str | None = None) -> WindReport:
-    """Get the noon wind forecast for the Lookout Mountain paragliding launch (about 6800 ft MSL).
+async def get_launch_wind(site: str, date: str | None = None) -> WindReport:
+    """Get one day's wind forecast for a paragliding launch, at the hour that site is judged on.
 
     Compares the HRRR and RRFS models. Each has surface wind and gust, wind at launch altitude, and
-    winds aloft at 8000, 10000 and 12000 ft. Directions are where the wind blows from. "Surface" is
-    10 m above the model's smoothed ground, hundreds of feet below launch (see its altitude_ft).
-    None of these show thermals or upslope flow on launch.
+    winds aloft. Directions are where the wind blows from. "Surface" is 10 m above the model's
+    smoothed ground, often hundreds of feet below launch (see its altitude_ft). None of these show
+    thermals or upslope flow on launch.
 
+    :param site: Site key, such as "lookout-golden".
     :param date: YYYY-MM-DD, "today" or "tomorrow". Omit for today, or tomorrow after sunset.
     :return: Wind from each model, plus a plain-language summary.
     """
     try:
-        return await forecaster.report(date)
+        return await forecaster.report(find_site(site), date)
     except ForecastError as error:
         raise ToolError(str(error)) from error
 
 
 @mcp.tool()
-async def get_flyable_days() -> Outlook:
-    """List which coming days may be flyable at the Lookout Mountain paragliding launch.
+async def get_flyable_days(site: str) -> Outlook:
+    """List which coming days may be flyable at a paragliding launch.
 
-    Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses noon
-    wind: northeast, east and southeast are good, north and south are maybe, and anything west or
-    over 20 mph sustained is out. It does not judge gusts, storms or clouds, so point out gusty days.
+    Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses the
+    site's own limits on wind direction and sustained speed. It does not judge gusts, storms or
+    clouds, so point out gusty days. `aloft_warning` is the lowest wind above launch that the site
+    warns about, if any; it doesn't change the verdict.
 
+    :param site: Site key, such as "lookout-golden".
     :return: A verdict and the winds for each day, plus a plain-language summary.
     """
     try:
-        return await forecaster.outlook()
+        return await forecaster.outlook(find_site(site))
     except ForecastError as error:
         raise ToolError(str(error)) from error
 
 
-@mcp.custom_route(f"{PREFIX}/wind", methods=["GET"])
-async def wind(request: Request) -> Response:
+@mcp.custom_route(f"{PREFIX}/flyable", methods=["GET"])
+async def flyable(request: Request) -> Response:
     """Serve the forecast over plain HTTP.
 
-    :param request: Request with optional `date` and `format` query parameters.
+    :param request: Request with a `site` and optional `date` and `format` query parameters.
     :return: Spoken-style text, or JSON when `format=json`.
     """
-    as_json = request.query_params.get("format") == "json"
+    query = request.query_params
+    as_json = query.get("format") == "json"
     try:
-        day = request.query_params.get("date")
-        report = await (forecaster.report(day) if day else forecaster.outlook())
+        site, day = find_site(query.get("site")), query.get("date")
+        report = await (forecaster.report(site, day) if day else forecaster.outlook(site))
     except ForecastError as error:
         # The message is still speakable, so Siri reads out the problem instead of failing.
         if as_json:

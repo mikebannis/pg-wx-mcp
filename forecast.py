@@ -32,13 +32,7 @@ PRESSURE_LEVELS_HPA = (
 SPOKEN_NAMES = {"HRRR": "H-triple-R"}
 SURFACE_HEIGHTS_M = (10, 80)
 GUSTY_SPREAD_MPH = 7
-ALOFT_ALTITUDES_FT = (8000, 10000, 12000)
 STRONG_MPH = 15
-# Sustained wind above this rules a day out. Gusts are reported but never judged.
-MAX_FLYABLE_MPH = 20
-# Launch faces northeast.
-GOOD_DIRECTIONS = {"northeast", "east", "southeast"}
-MAYBE_DIRECTIONS = {"north", "south"}
 FORECAST_DAYS = 5
 CACHE_SECONDS = 600
 TIMEOUT_SECONDS = 15
@@ -57,25 +51,73 @@ class ForecastError(Exception):
 
 @dataclass(frozen=True)
 class Site:
-    """A launch and the question we ask about it.
+    """A launch, when to look at it, and what makes it flyable.
 
+    Directions are 8-point compass names. Any direction that is neither good nor maybe rules a day
+    out.
+
+    :param key: Short name used in addresses and tool calls.
     :param name: Human-readable launch name.
     :param latitude: Launch latitude in degrees.
     :param longitude: Launch longitude in degrees.
     :param timezone: IANA timezone of the launch.
-    :param altitude_ft: Altitude above sea level to report wind at.
+    :param altitude_ft: Altitude above sea level to report wind at, near launch height.
     :param hour: Local hour (0-23) to report wind for.
+    :param good_directions: Wind directions that suit launch.
+    :param maybe_directions: Wind directions that might work.
+    :param max_mph: Sustained wind above this rules a day out. Gusts are reported, never judged.
+    :param aloft_altitudes_ft: Altitudes above launch to report, lowest first.
+    :param aloft_warning_directions: Directions aloft that deserve a warning.
+    :param aloft_warning_mph: Speed aloft at which those directions deserve a warning.
     """
 
+    key: str
     name: str
     latitude: float
     longitude: float
     timezone: str
     altitude_ft: int
     hour: int
+    good_directions: frozenset[str]
+    maybe_directions: frozenset[str]
+    max_mph: int
+    aloft_altitudes_ft: tuple[int, ...]
+    aloft_warning_directions: frozenset[str]
+    aloft_warning_mph: int
 
 
-LOOKOUT = Site("Lookout Mountain", 39.746229, -105.240379, "America/Denver", 6800, 12)
+LOOKOUT = Site(
+    key="lookout-golden",
+    name="Lookout Mountain",
+    latitude=39.746229,
+    longitude=-105.240379,
+    timezone="America/Denver",
+    altitude_ft=6800,
+    hour=12,
+    # Launch faces northeast.
+    good_directions=frozenset({"northeast", "east", "southeast"}),
+    maybe_directions=frozenset({"north", "south"}),
+    max_mph=20,
+    aloft_altitudes_ft=(7000, 8000, 9000, 10000, 11000, 12000),
+    # West wind comes over the mountains behind launch.
+    aloft_warning_directions=frozenset({"southwest", "west", "northwest"}),
+    aloft_warning_mph=20,
+)
+SITES = {site.key: site for site in (LOOKOUT,)}
+
+
+def find_site(key: str | None) -> Site:
+    """Look up a site by key.
+
+    :param key: Site key such as "lookout-golden".
+    :return: The matching site.
+    """
+    site = SITES.get((key or "").strip().lower())
+    if site is None:
+        # No default: a typo should never get a confident answer for the wrong hill.
+        problem = "I don't know that site" if key else "I need a site"
+        raise ForecastError(f"{problem}. Choose from: {', '.join(SITES)}.")
+    return site
 
 
 class Level(NamedTuple):
@@ -167,12 +209,15 @@ class DayOutlook:
     :param verdict: "flyable", "maybe" or "not flyable", judged on direction and sustained speed.
     :param models_disagree: Whether one model rules the day out and another doesn't.
     :param winds: One entry per model.
+    :param aloft_warning: Lowest wind above launch that meets the site's warning rule in any model,
+        or None. It doesn't change the verdict.
     """
 
     date: str
     verdict: str
     models_disagree: bool
     winds: list[ModelWind]
+    aloft_warning: Wind | None = None
 
 
 @dataclass(frozen=True)
@@ -309,7 +354,7 @@ def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> Model
     # The 10 m level can be missing on its own, so check that the lowest level really is it.
     has_surface = profile[0].height_m == data.forecast["elevation"] + SURFACE_HEIGHTS_M[0]
     gust = hourly["wind_gusts_10m"][index]
-    aloft = [interpolate(profile, altitude / FEET_PER_METER) for altitude in ALOFT_ALTITUDES_FT]
+    aloft = [interpolate(profile, altitude / FEET_PER_METER) for altitude in site.aloft_altitudes_ft]
     return ModelWind(
         model=name,
         launch=to_wind(launch),
@@ -426,51 +471,73 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
     return " ".join(parts)
 
 
-def judge_wind(wind: Wind) -> str:
+def judge_wind(wind: Wind, site: Site) -> str:
     """Rate one wind by direction and sustained speed.
 
     :param wind: Wind to rate.
+    :param site: Launch whose rules apply.
     :return: "flyable", "maybe" or "not flyable".
     """
-    if wind.speed_mph > MAX_FLYABLE_MPH:
+    if wind.speed_mph > site.max_mph:
         return "not flyable"
     direction = compass_name(wind.direction_deg, points=8)
     # A calm wind has no meaningful direction, so it can't rule a day out.
-    if wind.speed_mph == 0 or direction in GOOD_DIRECTIONS:
+    if wind.speed_mph == 0 or direction in site.good_directions:
         return "flyable"
-    return "maybe" if direction in MAYBE_DIRECTIONS else "not flyable"
+    return "maybe" if direction in site.maybe_directions else "not flyable"
 
 
-def judge_model(wind: ModelWind) -> str:
+def judge_model(wind: ModelWind, site: Site) -> str:
     """Rate one model's forecast.
 
     :param wind: A model that has a forecast.
+    :param site: Launch whose rules apply.
     :return: "flyable", "maybe" or "not flyable".
     """
-    # Take the worse of surface and launch altitude. An east surface wind under a west wind
-    # aloft puts launch in the lee, and the 6800 ft wind is the one nearest launch height, so a
-    # good surface wind alone isn't enough.
-    verdicts = {judge_wind(w) for w in (wind.surface, wind.launch) if w}
+    # Take the worse of surface and launch altitude. A good surface wind under an opposing wind
+    # higher up can put launch in the lee, and the launch-altitude wind is the nearer of the two
+    # to where people actually fly.
+    verdicts = {judge_wind(w, site) for w in (wind.surface, wind.launch) if w}
     return next(v for v in ("not flyable", "maybe", "flyable") if v in verdicts)
 
 
-def judge_day(day: date, winds: list[ModelWind]) -> DayOutlook:
+def find_aloft_warning(winds: list[ModelWind], site: Site) -> Wind | None:
+    """Find the lowest wind above launch that the site warns about.
+
+    :param winds: One entry per model.
+    :param site: Launch whose rules apply.
+    :return: The lowest such wind in any model, the stronger one if two models tie, or None.
+    """
+    matches = [
+        wind
+        for model in winds
+        for wind in model.aloft
+        if wind.speed_mph >= site.aloft_warning_mph
+        and compass_name(wind.direction_deg, points=8) in site.aloft_warning_directions
+    ]
+    return min(matches, key=lambda w: (w.altitude_ft, -w.speed_mph), default=None)
+
+
+def judge_day(day: date, winds: list[ModelWind], site: Site) -> DayOutlook:
     """Combine the models into one verdict.
 
     :param day: Local day.
     :param winds: One entry per model, at least one with a forecast.
+    :param site: Launch whose rules apply.
     :return: The day's outlook.
     """
-    verdicts = {judge_model(wind) for wind in winds if wind.launch}
+    verdicts = {judge_model(wind, site) for wind in winds if wind.launch}
     disagree = "not flyable" in verdicts and len(verdicts) > 1
     verdict = verdicts.pop() if len(verdicts) == 1 else "maybe"
-    return DayOutlook(day.isoformat(), verdict, disagree, winds)
+    warning = find_aloft_warning(winds, site)
+    return DayOutlook(day.isoformat(), verdict, disagree, winds, warning)
 
 
-def describe_flying_wind(wind: ModelWind) -> str:
+def describe_flying_wind(wind: ModelWind, site: Site) -> str:
     """Phrase one model's wind for the outlook, such as "northeast 5 gusting 12".
 
     :param wind: A model that has a forecast.
+    :param site: Launch whose rules apply.
     :return: Surface wind and gust, plus the launch-altitude wind when it changes the picture.
     """
     if wind.surface is None:
@@ -479,7 +546,7 @@ def describe_flying_wind(wind: ModelWind) -> str:
     if wind.surface_gust_mph is not None and wind.surface_gust_mph > wind.surface.speed_mph:
         phrase += f" gusting {wind.surface_gust_mph}"
     # Mention the higher wind only when the surface numbers would mislead without it.
-    differs = judge_wind(wind.launch) != judge_wind(wind.surface)
+    differs = judge_wind(wind.launch, site) != judge_wind(wind.surface, site)
     if differs or wind.launch.speed_mph > STRONG_MPH:
         phrase += f", with {describe_wind(wind.launch)} at {wind.launch.altitude_ft}"
     return phrase
@@ -494,11 +561,12 @@ def join_words(words: list[str]) -> str:
     return " and ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
 
 
-def summarize_outlook(days: list[DayOutlook], now: datetime) -> str:
+def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
     """Write the spoken outlook.
 
     :param days: Outlook per day, soonest first; at least one.
     :param now: Current local time at the launch.
+    :param site: Launch whose rules apply.
     :return: Plain sentences listing the possible days and their winds.
     """
 
@@ -527,12 +595,17 @@ def summarize_outlook(days: list[DayOutlook], now: datetime) -> str:
     for day in days:
         if day.verdict == "not flyable":
             continue
+        warning = ""
+        if day.aloft_warning:
+            altitude = f"{day.aloft_warning.altitude_ft // 1000}k"
+            warning = f", but wind at {altitude} is {describe_wind(day.aloft_warning)}"
         usable = [wind for wind in day.winds if wind.launch]
         if day.models_disagree:
             views = [
-                f"{SPOKEN_NAMES.get(w.model, w.model)} {describe_flying_wind(w)}" for w in usable
+                f"{SPOKEN_NAMES.get(w.model, w.model)} {describe_flying_wind(w, site)}"
+                for w in usable
             ]
-            parts.append(sentence(f"{name(day)}, models disagree: {'; '.join(views)}"))
+            parts.append(sentence(f"{name(day)}, models disagree: {'; '.join(views)}{warning}"))
         else:
             # Quote the windiest model, so a mild forecast never hides a strong one.
             windiest = max(
@@ -543,7 +616,7 @@ def summarize_outlook(days: list[DayOutlook], now: datetime) -> str:
                     w.surface_gust_mph or 0,
                 ),
             )
-            parts.append(sentence(f"{name(day)} is {describe_flying_wind(windiest)}"))
+            parts.append(sentence(f"{name(day)} is {describe_flying_wind(windiest, site)}{warning}"))
     return " ".join(parts)
 
 
@@ -650,12 +723,12 @@ class Forecaster:
         raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
 
     async def report(
-        self, requested_day: str | None = None, site: Site = LOOKOUT, now: datetime | None = None
+        self, site: Site, requested_day: str | None = None, now: datetime | None = None
     ) -> WindReport:
         """Answer "what's the wind at launch height?" for one day.
 
-        :param requested_day: "today", "tomorrow", YYYY-MM-DD, or None for the default.
         :param site: Launch, altitude and hour of interest.
+        :param requested_day: "today", "tomorrow", YYYY-MM-DD, or None for the default.
         :param now: Current time, overridable for tests.
         :return: Winds from every model plus a spoken summary.
         """
@@ -673,7 +746,7 @@ class Forecaster:
             winds=winds,
         )
 
-    async def outlook(self, site: Site = LOOKOUT, now: datetime | None = None) -> Outlook:
+    async def outlook(self, site: Site, now: datetime | None = None) -> Outlook:
         """Answer "which days may be flyable?" as far out as the models reach.
 
         :param site: Launch, altitude and hour of interest.
@@ -691,7 +764,7 @@ class Forecaster:
             # RRFS reaches furthest, so in practice this stops where RRFS does.
             if not any(wind.launch for wind in winds):
                 break
-            days.append(judge_day(day, winds))
+            days.append(judge_day(day, winds, site))
         if not days:
             raise ForecastError("The models have no forecast yet. Try again later.")
-        return Outlook(summarize_outlook(days, snapshot.now), site.name, days)
+        return Outlook(summarize_outlook(days, snapshot.now, site), site.name, days)

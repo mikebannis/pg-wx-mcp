@@ -16,9 +16,10 @@ REPORT = WindReport("It's windy.", "Lookout", "2026-12-24T12:00:00-07:00", 6800,
 class FakeForecaster:
     """Stands in for the real forecaster."""
 
-    async def report(self, requested_day=None):
+    async def report(self, site, requested_day=None):
         """Return a canned report.
 
+        :param site: Ignored.
         :param requested_day: "bad" triggers an error.
         :return: The canned report.
         """
@@ -26,9 +27,10 @@ class FakeForecaster:
             raise ForecastError("I need a date.")
         return REPORT
 
-    async def outlook(self):
+    async def outlook(self, site):
         """Return a canned outlook.
 
+        :param site: Ignored.
         :return: The canned outlook.
         """
         return Outlook("Friday is flyable.", "Lookout", [])
@@ -50,21 +52,21 @@ def call_tool(client, arguments, **headers):
     :return: The HTTP response.
     """
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "get_launch_wind", "arguments": arguments}}
+            "params": {"name": "get_launch_wind", "arguments": {"site": "lookout-golden"} | arguments}}
     accept = {"accept": "application/json, text/event-stream"}
     return client.post("/pg-wx-mcp/mcp", json=body, headers=accept | headers)
 
 
 def test_wind_text_and_json(client):
-    assert client.get("/pg-wx-mcp/wind").text == "Friday is flyable."
-    assert client.get("/pg-wx-mcp/wind?format=json").json()["days"] == []
-    assert client.get("/pg-wx-mcp/wind?date=today").text == "It's windy."
-    body = client.get("/pg-wx-mcp/wind?date=today&format=json").json()
+    assert client.get("/pg-wx-mcp/flyable?site=lookout-golden").text == "Friday is flyable."
+    assert client.get("/pg-wx-mcp/flyable?site=lookout-golden&format=json").json()["days"] == []
+    assert client.get("/pg-wx-mcp/flyable?site=lookout-golden&date=today").text == "It's windy."
+    body = client.get("/pg-wx-mcp/flyable?site=lookout-golden&date=today&format=json").json()
     assert body["winds"][0]["launch"]["direction_deg"] == 296
 
 
 def test_wind_error_is_speakable(client):
-    response = client.get("/pg-wx-mcp/wind?date=bad")
+    response = client.get("/pg-wx-mcp/flyable?site=lookout-golden&date=bad")
     assert (response.status_code, response.text) == (400, "I need a date.")
 
 
@@ -86,3 +88,13 @@ def test_rate_limit():
     inner = Starlette(routes=[Route("/", lambda request: PlainTextResponse("ok"))])
     client = TestClient(app_module.RateLimit(inner, per_minute=2))
     assert [client.get("/").status_code for _ in range(3)] == [200, 200, 429]
+
+
+def test_unknown_or_missing_site(client):
+    missing = client.get("/pg-wx-mcp/flyable")
+    assert (missing.status_code, missing.text) == (
+        400, "I need a site. Choose from: lookout-golden."
+    )
+    assert "I don't know that site" in client.get("/pg-wx-mcp/flyable?site=nope").text
+    result = call_tool(client, {"site": "nope"}).json()["result"]
+    assert result["isError"] and "lookout-golden" in result["content"][0]["text"]
