@@ -12,9 +12,9 @@ import httpx
 import pytest
 
 from forecast import (
-    LOOKOUT, MODELS, Forecaster, ForecastError, Level, ModelWind, Wind, build_profile, choose_day,
-    compass_name, describe_model, describe_overall, find_aloft_warning, interpolate, judge_day,
-    summarize_outlook,
+    LOOKOUT, MODELS, Forecaster, ForecastError, Level, ModelData, ModelWind, Wind, build_profile,
+    choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, interpolate,
+    judge_day, summarize_outlook,
 )
 
 DENVER = ZoneInfo("America/Denver")
@@ -48,6 +48,22 @@ def model_wind(launch, surface=None, gust=None) -> ModelWind:
     )
 
 
+def past_fixture(model: str, start: str) -> dict:
+    """Relabel a saved response so it begins on another date.
+
+    :param model: Open-Meteo model identifier.
+    :param start: First date, YYYY-MM-DD.
+    :return: The response with shifted hourly times.
+    """
+    forecast = copy.deepcopy(FIXTURES[model])
+    times = forecast["hourly"]["time"]
+    shift = datetime.fromisoformat(start) - datetime.fromisoformat(times[0])
+    forecast["hourly"]["time"] = [
+        (datetime.fromisoformat(t) + shift).isoformat(timespec="minutes") for t in times
+    ]
+    return forecast
+
+
 def make_forecaster(down=(), calls=None) -> Forecaster:
     """Build a forecaster that reads fixtures instead of the network.
 
@@ -63,6 +79,9 @@ def make_forecaster(down=(), calls=None) -> Forecaster:
             stamp = int(datetime(2026, 12, 23, 9, tzinfo=DENVER).timestamp())
             return httpx.Response(200, json={"last_run_initialisation_time": stamp})
         model = request.url.params["models"]
+        if request.url.host.startswith("historical"):
+            # Serve the saved days under whatever dates were asked for.
+            return httpx.Response(200, json=past_fixture(model, request.url.params["start_date"]))
         if model in down:
             return httpx.Response(503)
         return httpx.Response(200, json=FIXTURES[model])
@@ -83,7 +102,7 @@ def test_explicit_days():
     assert choose_day("2026-12-25", MORNING, SUNSET) == date(2026, 12, 25)
 
 
-@pytest.mark.parametrize("bad", ["someday", "2026-12-22", "2026-12-28"])
+@pytest.mark.parametrize("bad", ["someday", "2021-03-22", "2026-12-28"])
 def test_unusable_days_are_rejected(bad):
     with pytest.raises(ForecastError):
         choose_day(bad, MORNING, SUNSET)
@@ -322,3 +341,63 @@ def test_rules_come_from_the_site():
     west_site = dataclasses.replace(LOOKOUT, good_directions=frozenset({"west"}), max_mph=30)
     assert judge_day(date(2026, 12, 25), [BAD], west_site).verdict == "flyable"
     assert judge_day(date(2026, 12, 25), [GOOD], west_site).verdict == "not flyable"
+
+
+def test_past_day():
+    calls = []
+    forecaster = make_forecaster(calls=calls)
+    report = asyncio.run(forecaster.report(LOOKOUT, "2026-06-15", now=MORNING))
+    assert report.summary.startswith("June 15 was not flyable. June 15 at noon: strong northwest")
+    assert (report.verdict, report.valid_time) == ("not flyable", "2026-06-15T12:00:00-06:00")
+    assert all("historical" in url for url in calls)
+
+
+def test_past_day_names():
+    def opening(day):
+        summary = asyncio.run(make_forecaster().report(LOOKOUT, day, now=MORNING)).summary
+        return summary.split(" was ")[0]
+
+    assert opening("yesterday") == "Yesterday"
+    assert opening("2025-06-15") == "June 15, 2025"
+
+
+def test_past_day_without_one_model():
+    forecaster = make_forecaster(down=["ncep_rrfs_conus"])
+    empty = {"elevation": 1941.0, "hourly": {"time": []}}
+    forecaster._history[(LOOKOUT, "ncep_rrfs_conus", date(2026, 6, 15), date(2026, 6, 15))] = (
+        ModelData(empty, None, archived=True)
+    )
+    report = asyncio.run(forecaster.report(LOOKOUT, "2026-06-15", now=MORNING))
+    assert report.summary.endswith("RRFS has no data for that day.")
+
+
+def test_history_range():
+    history = asyncio.run(
+        make_forecaster().history(LOOKOUT, "2026-12-18", "2026-12-22", now=MORNING)
+    )
+    # The saved data covers today through Friday (HRRR for two days), then nothing.
+    assert [day.verdict for day in history.days] == [
+        "not flyable", "not flyable", "flyable", "no data", "no data"
+    ]
+    assert history.summary == "2026-12-18 to 2026-12-22: 1 flyable, 2 not flyable, 2 no data."
+    assert history.days[2].winds["HRRR"] == "has no data for that day"
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("2026-12-20", "today"), ("2026-12-20", "2026-12-19"), ("2026-01-01", None), ("junk", None)],
+)
+def test_bad_history_ranges(start, end):
+    with pytest.raises(ForecastError):
+        asyncio.run(make_forecaster().history(LOOKOUT, start, end, now=MORNING))
+
+
+def test_history_cache_is_bounded():
+    forecaster = make_forecaster()
+
+    async def ask():
+        for day in range(1, 21):
+            await forecaster.report(LOOKOUT, f"2026-06-{day:02d}", now=MORNING)
+
+    asyncio.run(ask())
+    assert len(forecaster._history) == 16

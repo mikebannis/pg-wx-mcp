@@ -24,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from forecast import SITES, Forecaster, ForecastError, Outlook, WindReport, find_site
+from forecast import SITES, Forecaster, ForecastError, History, Outlook, WindReport, find_site
 
 PREFIX = "/pg-wx-mcp"
 REQUESTS_PER_MINUTE = 60
@@ -47,7 +47,8 @@ async def get_launch_wind(site: str, date: str | None = None) -> WindReport:
     thermals or upslope flow on launch.
 
     :param site: Site key, such as "lookout-golden".
-    :param date: YYYY-MM-DD, "today" or "tomorrow". Omit for today, or tomorrow after sunset.
+    :param date: YYYY-MM-DD, "yesterday", "today" or "tomorrow". Omit for today, or tomorrow after
+        sunset. Past dates show what the models said, not what was measured.
     :return: Wind from each model, plus a plain-language summary.
     """
     try:
@@ -70,6 +71,25 @@ async def get_flyable_days(site: str) -> Outlook:
     """
     try:
         return await forecaster.outlook(find_site(site))
+    except ForecastError as error:
+        raise ToolError(str(error)) from error
+
+
+@mcp.tool()
+async def get_past_days(site: str, start: str, end: str | None = None) -> History:
+    """List which past days were flyable at a paragliding launch, by the site's own limits.
+
+    Uses archived model forecasts from shortly before each day, not measurements, so say so when
+    it matters. HRRR goes back to March 2021 and RRFS to September 2026. For more detail on one
+    day, use get_launch_wind.
+
+    :param site: Site key, such as "lookout-golden".
+    :param start: First day, YYYY-MM-DD.
+    :param end: Last day, YYYY-MM-DD, at most 92 days in all. Omit for yesterday.
+    :return: A verdict and brief winds for each day, oldest first.
+    """
+    try:
+        return await forecaster.history(find_site(site), start, end)
     except ForecastError as error:
         raise ToolError(str(error)) from error
 

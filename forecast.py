@@ -8,6 +8,9 @@ Data comes from Open-Meteo, which serves both models as JSON. The flow for one r
    target altitude.
 4. Return a `WindReport`, which carries both the numbers and a sentence suitable for speech.
 
+Past days come from Open-Meteo's archive of the same models. They show what the models said shortly
+beforehand, not what was measured.
+
 A model that fails or doesn't reach the requested hour is reported as unavailable, so one bad
 model never hides the other.
 """
@@ -15,6 +18,7 @@ model never hides the other.
 import asyncio
 import math
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
@@ -23,6 +27,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+HISTORY_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 META_URL = "https://api.open-meteo.com/data/{model}/static/meta.json"
 MODELS = {"HRRR": "ncep_hrrr_conus", "RRFS": "ncep_rrfs_conus"}
 PRESSURE_LEVELS_HPA = (
@@ -35,7 +40,14 @@ GUSTY_SPREAD_MPH = 7
 STRONG_MPH = 15
 FORECAST_DAYS = 5
 CACHE_SECONDS = 600
+# HRRR winds above the surface start here in the archive. RRFS only starts in September 2026.
+HISTORY_START = date(2021, 3, 23)
+MAX_HISTORY_DAYS = 92
+# Each distinct past range is its own entry, so cap them to keep memory bounded.
+MAX_HISTORY_CACHED = 16
 TIMEOUT_SECONDS = 15
+# The archive takes about 20 seconds for a full range, longer when it is cold.
+HISTORY_TIMEOUT_SECONDS = 50
 FEET_PER_METER = 3.28084
 COMPASS = (
     "north", "north-northeast", "northeast", "east-northeast",
@@ -139,10 +151,12 @@ class ModelData:
 
     :param forecast: Decoded Open-Meteo forecast response.
     :param latest_run: Start time of the model's newest run, or None if unknown.
+    :param archived: Whether this is past data from the archive.
     """
 
     forecast: dict
     latest_run: datetime | None
+    archived: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,6 +206,7 @@ class WindReport:
     :param valid_time: ISO local time the forecast is for.
     :param altitude_ft: Altitude above sea level in feet.
     :param winds: One entry per model.
+    :param verdict: "flyable", "maybe" or "not flyable", or None if no model has data.
     """
 
     summary: str
@@ -199,6 +214,7 @@ class WindReport:
     valid_time: str
     altitude_ft: int
     winds: list[ModelWind] = field(default_factory=list)
+    verdict: str | None = None
 
 
 @dataclass(frozen=True)
@@ -232,6 +248,36 @@ class Outlook:
     summary: str
     site: str
     days: list[DayOutlook]
+
+
+@dataclass(frozen=True)
+class PastDay:
+    """One past day, kept brief so a long range stays readable.
+
+    :param date: Local date, YYYY-MM-DD.
+    :param verdict: "flyable", "maybe", "not flyable" or "no data".
+    :param winds: Short phrase per model name.
+    :param aloft_warning: Lowest wind above launch that meets the site's warning rule, if any.
+    """
+
+    date: str
+    verdict: str
+    winds: dict[str, str]
+    aloft_warning: str | None = None
+
+
+@dataclass(frozen=True)
+class History:
+    """Flyability of a range of past days.
+
+    :param summary: Plain sentence counting the verdicts.
+    :param site: Launch name.
+    :param days: One entry per day, oldest first.
+    """
+
+    summary: str
+    site: str
+    days: list[PastDay]
 
 
 @dataclass(frozen=True)
@@ -340,7 +386,8 @@ def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> Model
         return ModelWind(name, problem="could not be reached")
 
     run = data.latest_run.isoformat() if data.latest_run else None
-    no_forecast = ModelWind(name, latest_run=run, problem="has no forecast for that time yet")
+    problem = "has no data for that day" if data.archived else "has no forecast for that time yet"
+    no_forecast = ModelWind(name, latest_run=run, problem=problem)
     target = f"{day.isoformat()}T{site.hour:02d}:00"
     hourly = data.forecast["hourly"]
     if target not in hourly["time"]:
@@ -365,10 +412,32 @@ def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> Model
     )
 
 
+def parse_day(text: str, today: date) -> date:
+    """Read a day the user typed or said.
+
+    :param text: "yesterday", "today", "tomorrow" or a YYYY-MM-DD date.
+    :param today: Current local date at the launch.
+    :return: The day, no earlier than the archive reaches.
+    """
+    text = text.strip().lower()
+    offsets = {"yesterday": -1, "today": 0, "tomorrow": 1}
+    if text in offsets:
+        return today + timedelta(days=offsets[text])
+    try:
+        day = date.fromisoformat(text)
+    except ValueError:
+        raise ForecastError(
+            "I need a date like 2027-05-14, or yesterday, today or tomorrow."
+        ) from None
+    if day < HISTORY_START:
+        raise ForecastError(f"The records only go back to {HISTORY_START:%B %-d, %Y}.")
+    return day
+
+
 def choose_day(requested: str | None, now: datetime, sunset: datetime) -> date:
     """Work out which day the user means.
 
-    :param requested: "today", "tomorrow", a YYYY-MM-DD date, or None/blank for the default.
+    :param requested: Anything `parse_day` accepts, or None/blank for the default.
     :param now: Current local time at the launch.
     :param sunset: Today's sunset at the launch.
     :return: The chosen day.
@@ -377,14 +446,7 @@ def choose_day(requested: str | None, now: datetime, sunset: datetime) -> date:
     text = (requested or "").strip().lower()
     if not text:
         return today + timedelta(days=1) if now >= sunset else today
-    if text in ("today", "tomorrow"):
-        return today + timedelta(days=text == "tomorrow")
-    try:
-        day = date.fromisoformat(text)
-    except ValueError:
-        raise ForecastError("I need a date like 2027-05-14, or today or tomorrow.") from None
-    if day < today:
-        raise ForecastError("That date is in the past.")
+    day = parse_day(text, today)
     if day >= today + timedelta(days=FORECAST_DAYS):
         raise ForecastError("That's too far out. These models only reach about two to three days.")
     return day
@@ -457,11 +519,19 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
     :return: Plain sentences with no symbols a speech engine would stumble on.
     """
     days_out = (day - now.date()).days
-    day_name = {0: "Today", 1: "Tomorrow"}.get(days_out, day.strftime("%A"))
+    if days_out < -1:
+        # A weekday alone is ambiguous in the past, so give the date.
+        day_name = day.strftime("%B %-d" if day.year == now.year else "%B %-d, %Y")
+    else:
+        names = {-1: "Yesterday", 0: "Today", 1: "Tomorrow"}
+        day_name = names.get(days_out, day.strftime("%A"))
     hour = "noon" if site.hour == 12 else datetime(2000, 1, 1, site.hour).strftime("%-I %p")
     # The day stays in because the default switches at sunset, so it isn't always obvious.
     overall = describe_overall(winds)
     parts = [f"{day_name} at {hour}: {overall}." if overall else f"{day_name} at {hour}."]
+    if days_out < 0 and overall:
+        verdict = judge_day(day, winds, site).verdict
+        parts.insert(0, f"{day_name} was {'a maybe' if verdict == 'maybe' else verdict}.")
     for wind in winds:
         name = SPOKEN_NAMES.get(wind.model, wind.model)
         if wind.launch is None:
@@ -620,6 +690,17 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
     return " ".join(parts)
 
 
+def local_now(site: Site, now: datetime | None) -> datetime:
+    """Get the current time at a launch.
+
+    :param site: Launch whose timezone applies.
+    :param now: Time to use instead of the clock, for tests.
+    :return: Time in the launch's timezone.
+    """
+    zone = ZoneInfo(site.timezone)
+    return (now or datetime.now(zone)).astimezone(zone)
+
+
 class Forecaster:
     """Fetches, caches and answers."""
 
@@ -630,16 +711,20 @@ class Forecaster:
         """
         self._client = client or httpx.AsyncClient(timeout=TIMEOUT_SECONDS)
         self._cache: dict[tuple[Site, str], tuple[float, ModelData]] = {}
+        self._history: dict[tuple[Site, str, date, date], ModelData] = {}
         self._lock = asyncio.Lock()
 
-    async def _get_json(self, url: str, params: dict | None = None) -> dict:
+    async def _get_json(
+        self, url: str, params: dict | None = None, timeout: float = TIMEOUT_SECONDS
+    ) -> dict:
         """Fetch and decode one JSON document.
 
         :param url: Address to fetch.
         :param params: Query parameters.
+        :param timeout: Seconds to wait before giving up.
         :return: Decoded body.
         """
-        response = await self._client.get(url, params=params)
+        response = await self._client.get(url, params=params, timeout=timeout)
         response.raise_for_status()
         return response.json()
 
@@ -670,26 +755,7 @@ class Forecaster:
         if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
             return cached[1]
 
-        suffixes = [f"{h}m" for h in SURFACE_HEIGHTS_M]
-        suffixes += [f"{p}hPa" for p in PRESSURE_LEVELS_HPA]
-        variables = [f"wind_{kind}_{s}" for s in suffixes for kind in ("speed", "direction")]
-        variables.append("wind_gusts_10m")
-        variables += [f"geopotential_height_{p}hPa" for p in PRESSURE_LEVELS_HPA]
-        params = {
-            "latitude": site.latitude,
-            "longitude": site.longitude,
-            "timezone": site.timezone,
-            "models": model_id,
-            "hourly": ",".join(variables),
-            "daily": "sunset",
-            "wind_speed_unit": "mph",
-            "forecast_days": FORECAST_DAYS,
-            # The default picks a cell of similar elevation, which can be miles from launch.
-            "cell_selection": "nearest",
-            # "nan" turns off Open-Meteo's terrain correction, so `elevation` in the response is
-            # the model's own ground height. The 10 m and 80 m winds are relative to that.
-            "elevation": "nan",
-        }
+        params = self._params(site, model_id) | {"forecast_days": FORECAST_DAYS}
         try:
             forecast, run = await asyncio.gather(
                 self._get_json(FORECAST_URL, params), self._latest_run(model_id, site.timezone)
@@ -700,6 +766,61 @@ class Forecaster:
         self._cache[(site, model_id)] = (time.monotonic(), data)
         return data
 
+    async def _fetch_past(
+        self, site: Site, model_id: str, start: date, end: date
+    ) -> ModelData | None:
+        """Get one model's archived data.
+
+        :param site: Launch to fetch for.
+        :param model_id: Open-Meteo model identifier.
+        :param start: First local day.
+        :param end: Last local day, inclusive.
+        :return: Fetched data, or None if Open-Meteo failed.
+        """
+        key = (site, model_id, start, end)
+        if key in self._history:
+            return self._history[key]
+        params = self._params(site, model_id) | {
+            "start_date": start.isoformat(), "end_date": end.isoformat(),
+        }
+        try:
+            forecast = await self._get_json(HISTORY_URL, params, HISTORY_TIMEOUT_SECONDS)
+        except (httpx.HTTPError, ValueError):
+            return None
+        data = ModelData(forecast, None, archived=True)
+        while len(self._history) >= MAX_HISTORY_CACHED:
+            self._history.pop(next(iter(self._history)))
+        self._history[key] = data
+        return data
+
+    @staticmethod
+    def _params(site: Site, model_id: str) -> dict:
+        """Build the query shared by live and archived requests.
+
+        :param site: Launch to fetch for.
+        :param model_id: Open-Meteo model identifier.
+        :return: Query parameters, without the dates.
+        """
+        suffixes = [f"{h}m" for h in SURFACE_HEIGHTS_M]
+        suffixes += [f"{p}hPa" for p in PRESSURE_LEVELS_HPA]
+        variables = [f"wind_{kind}_{s}" for s in suffixes for kind in ("speed", "direction")]
+        variables.append("wind_gusts_10m")
+        variables += [f"geopotential_height_{p}hPa" for p in PRESSURE_LEVELS_HPA]
+        return {
+            "latitude": site.latitude,
+            "longitude": site.longitude,
+            "timezone": site.timezone,
+            "models": model_id,
+            "hourly": ",".join(variables),
+            "daily": "sunset",
+            "wind_speed_unit": "mph",
+            # The default picks a cell of similar elevation, which can be miles from launch.
+            "cell_selection": "nearest",
+            # "nan" turns off Open-Meteo's terrain correction, so `elevation` in the response is
+            # the model's own ground height. The 10 m and 80 m winds are relative to that.
+            "elevation": "nan",
+        }
+
     async def _snapshot(self, site: Site, now: datetime | None) -> Snapshot:
         """Load every model along with the local time and sunset.
 
@@ -707,7 +828,7 @@ class Forecaster:
         :param now: Current time, or None to use the clock.
         :return: The loaded data.
         """
-        now = (now or datetime.now(ZoneInfo(site.timezone))).astimezone(ZoneInfo(site.timezone))
+        now = local_now(site, now)
         # The lock makes simultaneous first requests share one fetch instead of each hitting
         # Open-Meteo.
         async with self._lock:
@@ -722,20 +843,41 @@ class Forecaster:
                     return Snapshot(now, sunset_time, fetched)
         raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
 
+    async def _past(self, site: Site, start: date, end: date) -> list[ModelData | None]:
+        """Load archived data for every model.
+
+        :param site: Launch to load.
+        :param start: First local day.
+        :param end: Last local day, inclusive.
+        :return: Data per model in `MODELS` order.
+        """
+        fetched = await asyncio.gather(
+            *(self._fetch_past(site, m, start, end) for m in MODELS.values())
+        )
+        if not any(fetched):
+            raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
+        return fetched
+
     async def report(
         self, site: Site, requested_day: str | None = None, now: datetime | None = None
     ) -> WindReport:
         """Answer "what's the wind at launch height?" for one day.
 
         :param site: Launch, altitude and hour of interest.
-        :param requested_day: "today", "tomorrow", YYYY-MM-DD, or None for the default.
+        :param requested_day: Anything `parse_day` accepts, or None for the default.
         :param now: Current time, overridable for tests.
         :return: Winds from every model plus a spoken summary.
         """
-        snapshot = await self._snapshot(site, now)
-        now = snapshot.now
-        day = choose_day(requested_day, now, snapshot.sunset)
-        winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, snapshot.fetched)]
+        now = local_now(site, now)
+        day = parse_day(requested_day, now.date()) if (requested_day or "").strip() else None
+        if day and day < now.date():
+            fetched = await self._past(site, day, day)
+        else:
+            snapshot = await self._snapshot(site, now)
+            day = choose_day(requested_day, now, snapshot.sunset)
+            fetched = snapshot.fetched
+        winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
+        has_data = any(wind.launch for wind in winds)
         return WindReport(
             summary=summarize(site, day, now, winds),
             site=site.name,
@@ -744,6 +886,7 @@ class Forecaster:
             ).isoformat(),
             altitude_ft=site.altitude_ft,
             winds=winds,
+            verdict=judge_day(day, winds, site).verdict if has_data else None,
         )
 
     async def outlook(self, site: Site, now: datetime | None = None) -> Outlook:
@@ -768,3 +911,44 @@ class Forecaster:
         if not days:
             raise ForecastError("The models have no forecast yet. Try again later.")
         return Outlook(summarize_outlook(days, snapshot.now, site), site.name, days)
+
+    async def history(
+        self, site: Site, start: str, end: str | None = None, now: datetime | None = None
+    ) -> History:
+        """Answer "which past days were flyable?".
+
+        :param site: Launch, altitude and hour of interest.
+        :param start: First day, in any form `parse_day` accepts.
+        :param end: Last day, inclusive; yesterday if omitted.
+        :param now: Current time, overridable for tests.
+        :return: A brief verdict per day.
+        """
+        today = local_now(site, now).date()
+        first, last = parse_day(start, today), parse_day(end or "yesterday", today)
+        if last >= today:
+            raise ForecastError("Past days have to end by yesterday.")
+        if first > last:
+            raise ForecastError("The first day has to come before the last day.")
+        if (last - first).days >= MAX_HISTORY_DAYS:
+            raise ForecastError(f"I can look at up to {MAX_HISTORY_DAYS} days at a time.")
+
+        fetched = await self._past(site, first, last)
+        days = []
+        for offset in range((last - first).days + 1):
+            day = first + timedelta(days=offset)
+            winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
+            phrases = {
+                wind.model: describe_model(wind) if wind.launch else wind.problem for wind in winds
+            }
+            if not any(wind.launch for wind in winds):
+                days.append(PastDay(day.isoformat(), "no data", phrases))
+                continue
+            outlook = judge_day(day, winds, site)
+            aloft = outlook.aloft_warning
+            warning = f"{describe_wind(aloft)} at {aloft.altitude_ft}" if aloft else None
+            days.append(PastDay(outlook.date, outlook.verdict, phrases, warning))
+
+        counts = Counter(day.verdict for day in days)
+        verdicts = ("flyable", "maybe", "not flyable", "no data")
+        tally = ", ".join(f"{counts[v]} {v}" for v in verdicts if counts[v])
+        return History(f"{first} to {last}: {tally}.", site.name, days)

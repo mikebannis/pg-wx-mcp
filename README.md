@@ -17,10 +17,12 @@ curl 'http://localhost:8787/pg-wx-mcp/flyable?site=lookout-golden'
 `/pg-wx-mcp/flyable` takes:
 
 - `site` (required): the site's key.
-- `date`: `today`, `tomorrow` or `YYYY-MM-DD`, to detail one day instead of listing the flyable ones.
+- `date`: `yesterday`, `today`, `tomorrow` or `YYYY-MM-DD`, to detail one day instead of listing the flyable ones.
 - `format=json`: full detail, including exact degrees, winds aloft and model run times.
 
 HRRR reaches about two days out and RRFS about three.
+
+Past dates use Open-Meteo's archive of the same models, back to March 23, 2021 for HRRR and September 26, 2026 for RRFS. They show what the models said shortly beforehand, not what was measured. Over MCP, `get_past_days` judges a range of up to 92 days at once.
 
 ## How days are judged
 
