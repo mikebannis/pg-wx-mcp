@@ -1,0 +1,2 @@
+# The only thing the deploy user may do as root. Installed as /etc/sudoers.d/pg-wx-deploy.
+pg-wx-deploy ALL=(root) NOPASSWD: /bin/systemctl restart pg-wx-mcp

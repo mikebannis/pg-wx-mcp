@@ -4,10 +4,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=mikebannister
-WorkingDirectory=/home/mikebannister/code/pg-wx-mcp
+User=pg-wx
+WorkingDirectory=/srv/pg-wx-mcp
 # Listens on localhost only by default. Apache is the public front door.
-ExecStart=/home/mikebannister/code/pg-wx-mcp/.venv/bin/python app.py
+ExecStart=/srv/pg-wx-mcp/.venv/bin/python app.py
 Restart=always
 RestartSec=5
 NoNewPrivileges=true
