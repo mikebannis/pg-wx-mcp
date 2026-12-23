@@ -13,8 +13,10 @@ Environment variables: `PG_WX_HOST` and `PG_WX_PORT` set the listening address, 
 
 import os
 import time
+import tomllib
 from collections import deque
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
 
 import uvicorn
 from mcp.server import MCPServer
@@ -28,13 +30,50 @@ from forecast import SITES, Forecaster, ForecastError, History, Outlook, WindRep
 
 PREFIX = "/pg-wx-mcp"
 REQUESTS_PER_MINUTE = 60
+# Every merge to main raises this, so it identifies exactly which code is running.
+VERSION = tomllib.loads((Path(__file__).parent / "pyproject.toml").read_text())["project"]["version"]
 
 forecaster = Forecaster()
 mcp = MCPServer(
     "pg-wx-mcp",
+    version=VERSION,
     instructions="Forecast wind for paragliding launches. Sites: "
     + ", ".join(f"{site.key} ({site.name})" for site in SITES.values()),
 )
+
+
+@dataclass(frozen=True)
+class SiteInfo:
+    """Where a site is and when it is judged.
+
+    :param key: Site key to pass to the other tools.
+    :param name: Launch name.
+    :param latitude: Launch latitude in degrees.
+    :param longitude: Launch longitude in degrees.
+    :param altitude_ft: Altitude above sea level that launch wind is reported at.
+    :param hour: Local hour (0-23) that days are judged on.
+    :param timezone: IANA timezone of the launch.
+    """
+
+    key: str
+    name: str
+    latitude: float
+    longitude: float
+    altitude_ft: int
+    hour: int
+    timezone: str
+
+
+@mcp.tool()
+async def list_sites() -> list[SiteInfo]:
+    """List every paragliding launch the other tools can forecast.
+
+    :return: Each site's key, name, location, and the local hour it is judged on.
+    """
+    return [
+        SiteInfo(**{field.name: getattr(site, field.name) for field in fields(SiteInfo)})
+        for site in SITES.values()
+    ]
 
 
 @mcp.tool()
@@ -46,7 +85,7 @@ async def get_launch_wind(site: str, date: str | None = None) -> WindReport:
     smoothed ground, often hundreds of feet below launch (see its altitude_ft). None of these show
     thermals or upslope flow on launch.
 
-    :param site: Site key, such as "lookout-golden".
+    :param site: Site key from list_sites, such as "lookout-golden".
     :param date: YYYY-MM-DD, "yesterday", "today" or "tomorrow". Omit for today, or tomorrow after
         sunset. Past dates show what the models said, not what was measured.
     :return: Wind from each model, plus a plain-language summary.
@@ -66,7 +105,7 @@ async def get_flyable_days(site: str) -> Outlook:
     clouds, so point out gusty days. `aloft_warning` is the lowest wind above launch that the site
     warns about, if any; it doesn't change the verdict.
 
-    :param site: Site key, such as "lookout-golden".
+    :param site: Site key from list_sites, such as "lookout-golden".
     :return: A verdict and the winds for each day, plus a plain-language summary.
     """
     try:
@@ -83,7 +122,7 @@ async def get_past_days(site: str, start: str, end: str | None = None) -> Histor
     it matters. HRRR goes back to March 2021 and RRFS to September 2026. For more detail on one
     day, use get_launch_wind.
 
-    :param site: Site key, such as "lookout-golden".
+    :param site: Site key from list_sites, such as "lookout-golden".
     :param start: First day, YYYY-MM-DD.
     :param end: Last day, YYYY-MM-DD, at most 92 days in all. Omit for yesterday.
     :return: A verdict and brief winds for each day, oldest first.

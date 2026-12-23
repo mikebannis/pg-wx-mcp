@@ -66,6 +66,16 @@ Then say "Hey Siri, launch wind".
 - `PG_WX_PORT`: listening port, default `8787`.
 - `PG_WX_ALLOWED_HOSTS`: comma-separated public hostnames allowed to reach the MCP endpoint, needed once it runs behind a real domain.
 
+## Versions
+
+Every pull request has to raise the version, and the tests fail if it doesn't:
+
+```sh
+uv version --bump minor
+```
+
+Use `patch` for a fix, `minor` for a new feature, and `major` for a change that breaks existing shortcuts or tool calls. This updates `pyproject.toml` and `uv.lock`, so commit both. MCP clients see the version in the server info.
+
 ## Deploy
 
 Every pull request and every push to `main` runs the tests. When they pass on `main`, GitHub Actions deploys to the server. The workflow is `.github/workflows/ci.yml`.

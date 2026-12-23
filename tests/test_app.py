@@ -98,3 +98,25 @@ def test_unknown_or_missing_site(client):
     assert "I don't know that site" in client.get("/pg-wx-mcp/flyable?site=nope").text
     result = call_tool(client, {"site": "nope"}).json()["result"]
     assert result["isError"] and "lookout-golden" in result["content"][0]["text"]
+
+
+def test_list_sites_covers_every_site(client):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "list_sites", "arguments": {}}}
+    accept = {"accept": "application/json, text/event-stream"}
+    result = client.post("/pg-wx-mcp/mcp", json=body, headers=accept).json()["result"]
+    sites = result["structuredContent"]["result"]
+    assert [site["key"] for site in sites] == list(app_module.SITES)
+    assert sites[0] == {
+        "key": "lookout-golden", "name": "Lookout Mountain", "latitude": 39.746229,
+        "longitude": -105.240379, "altitude_ft": 6800, "hour": 12, "timezone": "America/Denver",
+    }
+
+
+def test_server_reports_its_version(client):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+                       "clientInfo": {"name": "test", "version": "1"}}}
+    accept = {"accept": "application/json, text/event-stream"}
+    result = client.post("/pg-wx-mcp/mcp", json=body, headers=accept).json()["result"]
+    assert result["serverInfo"]["version"] == app_module.VERSION
