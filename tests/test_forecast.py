@@ -401,3 +401,30 @@ def test_history_cache_is_bounded():
 
     asyncio.run(ask())
     assert len(forecaster._history) == 16
+
+
+def test_reasons_name_the_model_height_and_limit():
+    outlook = judge_day(date(2026, 12, 25), [BAD, GOOD], LOOKOUT)
+    assert outlook.verdict == "maybe"
+    assert outlook.reasons == [
+        "M surface wind is west (270 degrees), which is not flyable",
+        "M 6800 ft wind is 28 mph, over the 20 mph limit",
+        "M 6800 ft wind is west (290 degrees), which is not flyable",
+    ]
+
+
+def test_reasons_for_maybe_and_flyable_days():
+    maybe = judge_day(date(2026, 12, 25), [model_wind((180, 4), surface=(90, 3))], LOOKOUT)
+    assert maybe.reasons == ["M 6800 ft wind is south (180 degrees), which is only a maybe"]
+    assert judge_day(date(2026, 12, 25), [GOOD, NO_DATA], LOOKOUT).reasons == []
+
+
+def test_every_answer_carries_reasons():
+    forecaster = make_forecaster()
+    report = asyncio.run(forecaster.report(LOOKOUT, "tomorrow", now=MORNING))
+    outlook = asyncio.run(forecaster.outlook(LOOKOUT, now=MORNING))
+    history = asyncio.run(forecaster.history(LOOKOUT, "2026-12-19", "2026-12-20", now=MORNING))
+    for day in (report, *outlook.days, *history.days):
+        assert bool(day.reasons) == (day.verdict != "flyable")
+    assert "HRRR 6800 ft wind is 28 mph, over the 20 mph limit" in report.reasons
+    assert "limit" not in outlook.summary
