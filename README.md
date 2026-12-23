@@ -30,6 +30,8 @@ Each site has its own limits. For Lookout, NE, E and SE wind is flyable, N and S
 
 If either model has SW, W or NW wind of 20 mph or more between 7,000' and 12,000' on a listed day, the reply adds the lowest altitude where that happens, such as "but wind at 10k is west 21". It doesn't change the verdict.
 
+The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 20 mph limit". The `list_sites` tool returns each site's limits.
+
 "Surface" is 10 m above the model's own ground. The models smooth the hill, so for Lookout that is roughly 6000' in HRRR and 6400' in RRFS, well below launch.
 
 ## Add a site

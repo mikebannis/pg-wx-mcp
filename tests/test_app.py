@@ -110,6 +110,15 @@ def test_list_sites_covers_every_site(client):
     assert sites[0] == {
         "key": "lookout-golden", "name": "Lookout Mountain", "latitude": 39.746229,
         "longitude": -105.240379, "altitude_ft": 6800, "hour": 12, "timezone": "America/Denver",
+        "limits": {
+            "good_directions": ["northeast", "east", "southeast"],
+            "maybe_directions": ["north", "south"],
+            "max_sustained_mph": 20,
+            "aloft_warning_directions": ["southwest", "west", "northwest"],
+            "aloft_warning_mph": 20,
+            "aloft_altitudes_ft": [7000, 8000, 9000, 10000, 11000, 12000],
+            "gusty_spread_mph": 7,
+        },
     }
 
 

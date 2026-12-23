@@ -207,6 +207,7 @@ class WindReport:
     :param altitude_ft: Altitude above sea level in feet.
     :param winds: One entry per model.
     :param verdict: "flyable", "maybe" or "not flyable", or None if no model has data.
+    :param reasons: Which model, height and limit kept the day from being flyable.
     """
 
     summary: str
@@ -215,6 +216,18 @@ class WindReport:
     altitude_ft: int
     winds: list[ModelWind] = field(default_factory=list)
     verdict: str | None = None
+    reasons: list[str] = field(default_factory=list)
+
+
+class Problem(NamedTuple):
+    """One of a site's limits that a wind misses.
+
+    :param verdict: What it makes the day: "maybe" or "not flyable".
+    :param reason: Phrase that follows "the wind", such as "is 24 mph, over the 20 mph limit".
+    """
+
+    verdict: str
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -227,6 +240,7 @@ class DayOutlook:
     :param winds: One entry per model.
     :param aloft_warning: Lowest wind above launch that meets the site's warning rule in any model,
         or None. It doesn't change the verdict.
+    :param reasons: Which model, height and limit kept the day from being flyable.
     """
 
     date: str
@@ -234,6 +248,7 @@ class DayOutlook:
     models_disagree: bool
     winds: list[ModelWind]
     aloft_warning: Wind | None = None
+    reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -258,12 +273,14 @@ class PastDay:
     :param verdict: "flyable", "maybe", "not flyable" or "no data".
     :param winds: Short phrase per model name.
     :param aloft_warning: Lowest wind above launch that meets the site's warning rule, if any.
+    :param reasons: Which model, height and limit kept the day from being flyable.
     """
 
     date: str
     verdict: str
     winds: dict[str, str]
     aloft_warning: str | None = None
+    reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -541,6 +558,28 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
     return " ".join(parts)
 
 
+def find_problems(wind: Wind, site: Site) -> list[Problem]:
+    """List each of the site's limits that a wind misses.
+
+    :param wind: Wind to check.
+    :param site: Launch whose rules apply.
+    :return: One entry per missed limit; empty if the wind is flyable.
+    """
+    problems = []
+    if wind.speed_mph > site.max_mph:
+        reason = f"is {wind.speed_mph} mph, over the {site.max_mph} mph limit"
+        problems.append(Problem("not flyable", reason))
+    direction = compass_name(wind.direction_deg, points=8)
+    # A calm wind has no meaningful direction, so it can't rule a day out.
+    if wind.speed_mph > 0 and direction not in site.good_directions:
+        described = f"is {direction} ({wind.direction_deg} degrees)"
+        if direction in site.maybe_directions:
+            problems.append(Problem("maybe", f"{described}, which is only a maybe"))
+        else:
+            problems.append(Problem("not flyable", f"{described}, which is not flyable"))
+    return problems
+
+
 def judge_wind(wind: Wind, site: Site) -> str:
     """Rate one wind by direction and sustained speed.
 
@@ -548,13 +587,26 @@ def judge_wind(wind: Wind, site: Site) -> str:
     :param site: Launch whose rules apply.
     :return: "flyable", "maybe" or "not flyable".
     """
-    if wind.speed_mph > site.max_mph:
-        return "not flyable"
-    direction = compass_name(wind.direction_deg, points=8)
-    # A calm wind has no meaningful direction, so it can't rule a day out.
-    if wind.speed_mph == 0 or direction in site.good_directions:
-        return "flyable"
-    return "maybe" if direction in site.maybe_directions else "not flyable"
+    verdicts = {problem.verdict for problem in find_problems(wind, site)}
+    return next((v for v in ("not flyable", "maybe") if v in verdicts), "flyable")
+
+
+def explain_verdict(winds: list[ModelWind], site: Site) -> list[str]:
+    """Say which model, height and limit kept a day from being flyable.
+
+    :param winds: One entry per model.
+    :param site: Launch whose rules apply.
+    :return: Reasons such as "HRRR surface wind is 24 mph, over the 20 mph limit"; empty if every
+        model says flyable.
+    """
+    return [
+        f"{model.model} {height} wind {problem.reason}"
+        for model in winds
+        if model.launch
+        for height, wind in (("surface", model.surface), (f"{site.altitude_ft} ft", model.launch))
+        if wind
+        for problem in find_problems(wind, site)
+    ]
 
 
 def judge_model(wind: ModelWind, site: Site) -> str:
@@ -600,7 +652,8 @@ def judge_day(day: date, winds: list[ModelWind], site: Site) -> DayOutlook:
     disagree = "not flyable" in verdicts and len(verdicts) > 1
     verdict = verdicts.pop() if len(verdicts) == 1 else "maybe"
     warning = find_aloft_warning(winds, site)
-    return DayOutlook(day.isoformat(), verdict, disagree, winds, warning)
+    reasons = explain_verdict(winds, site)
+    return DayOutlook(day.isoformat(), verdict, disagree, winds, warning, reasons)
 
 
 def describe_flying_wind(wind: ModelWind, site: Site) -> str:
@@ -887,6 +940,7 @@ class Forecaster:
             altitude_ft=site.altitude_ft,
             winds=winds,
             verdict=judge_day(day, winds, site).verdict if has_data else None,
+            reasons=explain_verdict(winds, site),
         )
 
     async def outlook(self, site: Site, now: datetime | None = None) -> Outlook:
@@ -946,7 +1000,7 @@ class Forecaster:
             outlook = judge_day(day, winds, site)
             aloft = outlook.aloft_warning
             warning = f"{describe_wind(aloft)} at {aloft.altitude_ft}" if aloft else None
-            days.append(PastDay(outlook.date, outlook.verdict, phrases, warning))
+            days.append(PastDay(outlook.date, outlook.verdict, phrases, warning, outlook.reasons))
 
         counts = Counter(day.verdict for day in days)
         verdicts = ("flyable", "maybe", "not flyable", "no data")

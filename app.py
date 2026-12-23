@@ -15,7 +15,7 @@ import os
 import time
 import tomllib
 from collections import deque
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import uvicorn
@@ -26,7 +26,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from forecast import SITES, Forecaster, ForecastError, History, Outlook, WindReport, find_site
+from forecast import (
+    COMPASS, GUSTY_SPREAD_MPH, SITES, Forecaster, ForecastError, History, Outlook, Site, WindReport,
+    find_site,
+)
 
 PREFIX = "/pg-wx-mcp"
 REQUESTS_PER_MINUTE = 60
@@ -43,8 +46,30 @@ mcp = MCPServer(
 
 
 @dataclass(frozen=True)
+class SiteLimits:
+    """What makes a day flyable at a site. Directions are where the wind blows from.
+
+    :param good_directions: Flyable directions.
+    :param maybe_directions: Directions that make a day a maybe. Any not listed rule it out.
+    :param max_sustained_mph: Sustained wind above this rules a day out.
+    :param aloft_warning_directions: Directions above launch that earn a warning.
+    :param aloft_warning_mph: Speed at or above which those directions earn a warning.
+    :param aloft_altitudes_ft: Altitudes above sea level checked for that warning.
+    :param gusty_spread_mph: Surface gusts more than this above the surface wind count as gusty.
+    """
+
+    good_directions: list[str]
+    maybe_directions: list[str]
+    max_sustained_mph: int
+    aloft_warning_directions: list[str]
+    aloft_warning_mph: int
+    aloft_altitudes_ft: list[int]
+    gusty_spread_mph: int
+
+
+@dataclass(frozen=True)
 class SiteInfo:
-    """Where a site is and when it is judged.
+    """Where a site is, when it is judged, and by what limits.
 
     :param key: Site key to pass to the other tools.
     :param name: Launch name.
@@ -53,6 +78,7 @@ class SiteInfo:
     :param altitude_ft: Altitude above sea level that launch wind is reported at.
     :param hour: Local hour (0-23) that days are judged on.
     :param timezone: IANA timezone of the launch.
+    :param limits: The limits its verdicts use.
     """
 
     key: str
@@ -62,18 +88,49 @@ class SiteInfo:
     altitude_ft: int
     hour: int
     timezone: str
+    limits: SiteLimits
+
+
+def describe_site(site: Site) -> SiteInfo:
+    """Collect what a client needs to know about a site.
+
+    :param site: Site to describe.
+    :return: Its location, judging hour and limits.
+    """
+
+    def in_order(directions: frozenset[str]) -> list[str]:
+        return [name for name in COMPASS if name in directions]
+
+    return SiteInfo(
+        key=site.key,
+        name=site.name,
+        latitude=site.latitude,
+        longitude=site.longitude,
+        altitude_ft=site.altitude_ft,
+        hour=site.hour,
+        timezone=site.timezone,
+        limits=SiteLimits(
+            good_directions=in_order(site.good_directions),
+            maybe_directions=in_order(site.maybe_directions),
+            max_sustained_mph=site.max_mph,
+            aloft_warning_directions=in_order(site.aloft_warning_directions),
+            aloft_warning_mph=site.aloft_warning_mph,
+            aloft_altitudes_ft=list(site.aloft_altitudes_ft),
+            gusty_spread_mph=GUSTY_SPREAD_MPH,
+        ),
+    )
 
 
 @mcp.tool()
 async def list_sites() -> list[SiteInfo]:
-    """List every paragliding launch the other tools can forecast.
+    """List every paragliding launch the other tools can forecast, and the limits each is judged by.
 
-    :return: Each site's key, name, location, and the local hour it is judged on.
+    Each model is judged on the worse of its surface and launch-altitude winds. If one model rules a
+    day out and another doesn't, the day is a maybe. Gusts and wind aloft only add warnings.
+
+    :return: Each site's key, name, location, judging hour and limits.
     """
-    return [
-        SiteInfo(**{field.name: getattr(site, field.name) for field in fields(SiteInfo)})
-        for site in SITES.values()
-    ]
+    return [describe_site(site) for site in SITES.values()]
 
 
 @mcp.tool()
@@ -101,7 +158,8 @@ async def get_flyable_days(site: str) -> Outlook:
     """List which coming days may be flyable at a paragliding launch.
 
     Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses the
-    site's own limits on wind direction and sustained speed. It does not judge gusts, storms or
+    site's own limits on wind direction and sustained speed, which list_sites returns, and `reasons`
+    says which model, height and limit kept a day from being flyable. It does not judge gusts, storms or
     clouds, so point out gusty days. `aloft_warning` is the lowest wind above launch that the site
     warns about, if any; it doesn't change the verdict.
 
