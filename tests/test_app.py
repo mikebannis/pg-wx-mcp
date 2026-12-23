@@ -7,7 +7,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 import app as app_module
-from forecast import ForecastError, ModelWind, Wind, WindReport
+from forecast import ForecastError, ModelWind, Outlook, Wind, WindReport
 
 REPORT = WindReport("It's windy.", "Lookout", "2026-12-24T12:00:00-07:00", 6800,
                     [ModelWind("HRRR", Wind(296, "west-northwest", 28, 6800))])
@@ -25,6 +25,13 @@ class FakeForecaster:
         if requested_day == "bad":
             raise ForecastError("I need a date.")
         return REPORT
+
+    async def outlook(self):
+        """Return a canned outlook.
+
+        :return: The canned outlook.
+        """
+        return Outlook("Friday is flyable.", "Lookout", [])
 
 
 @pytest.fixture
@@ -49,8 +56,10 @@ def call_tool(client, arguments, **headers):
 
 
 def test_wind_text_and_json(client):
-    assert client.get("/pg-wx-mcp/wind").text == "It's windy."
-    body = client.get("/pg-wx-mcp/wind?format=json").json()
+    assert client.get("/pg-wx-mcp/wind").text == "Friday is flyable."
+    assert client.get("/pg-wx-mcp/wind?format=json").json()["days"] == []
+    assert client.get("/pg-wx-mcp/wind?date=today").text == "It's windy."
+    body = client.get("/pg-wx-mcp/wind?date=today&format=json").json()
     assert body["winds"][0]["launch"]["direction_deg"] == 296
 
 

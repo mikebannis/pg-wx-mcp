@@ -14,13 +14,15 @@ uv run python app.py
 curl 'http://localhost:8787/pg-wx-mcp/wind'
 ```
 
-The text reply is kept short for Siri. It opens with the day and an overall strength and direction from whichever model is windiest at 6800' (light under 7 mph, medium 7 to 15, strong over 15). "Gusty" is added when either model's surface gust is more than 7 mph above its surface wind. Then each model gives its surface wind and gust, followed by its 6800' wind, all in mph.
+With no `date`, `/pg-wx-mcp/wind` lists which days may be flyable, as far out as RRFS reaches. The verdict uses noon wind, taking the worse of the surface and 6800' winds: NE, E and SE are flyable, N and S are maybe, and SW, W, NW or anything over 20 mph sustained is not. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged.
+
+With a `date`, it details that day instead. The reply opens with the day and an overall strength and direction from whichever model is windiest at 6800' (light under 7 mph, medium 7 to 15, strong over 15). "Gusty" is added when either model's surface gust is more than 7 mph above its surface wind. Then each model gives its surface wind and gust, followed by its 6800' wind, all in mph.
 
 "Surface" is 10 m above the model's own ground. The models smooth the hill, so that is roughly 6000' in HRRR and 6400' in RRFS, well below launch.
 
 The JSON and MCP replies add exact degrees, winds at 8,000', 10,000' and 12,000', and model run times.
 
-`/pg-wx-mcp/wind` accepts `date` (`today`, `tomorrow` or `YYYY-MM-DD`) and `format=json`. HRRR reaches about two days out and RRFS about three.
+The endpoint accepts `date` (`today`, `tomorrow` or `YYYY-MM-DD`) and `format=json`. HRRR reaches about two days out and RRFS about three.
 
 Run the tests with `uv run pytest`.
 

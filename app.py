@@ -1,7 +1,8 @@
 """Web app exposing the launch wind forecast two ways.
 
 - `/pg-wx-mcp/mcp`: an MCP server (streamable HTTP) for Claude and other assistants.
-- `/pg-wx-mcp/wind`: plain text for a Siri Shortcut to speak, or JSON with `format=json`.
+- `/pg-wx-mcp/wind`: plain text for a Siri Shortcut to speak, or JSON with `format=json`. Lists
+  the flyable days, or details one day when given a `date`.
 
 Both call the same `Forecaster`, so they share its cache and always agree. Paths include the
 public prefix, so a reverse proxy can pass them through unchanged.
@@ -23,7 +24,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from forecast import Forecaster, ForecastError, WindReport
+from forecast import Forecaster, ForecastError, Outlook, WindReport
 
 PREFIX = "/pg-wx-mcp"
 REQUESTS_PER_MINUTE = 60
@@ -53,6 +54,22 @@ async def get_launch_wind(date: str | None = None) -> WindReport:
         raise ToolError(str(error)) from error
 
 
+@mcp.tool()
+async def get_flyable_days() -> Outlook:
+    """List which coming days may be flyable at the Lookout Mountain paragliding launch.
+
+    Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses noon
+    wind: northeast, east and southeast are good, north and south are maybe, and anything west or
+    over 20 mph sustained is out. It does not judge gusts, storms or clouds, so point out gusty days.
+
+    :return: A verdict and the winds for each day, plus a plain-language summary.
+    """
+    try:
+        return await forecaster.outlook()
+    except ForecastError as error:
+        raise ToolError(str(error)) from error
+
+
 @mcp.custom_route(f"{PREFIX}/wind", methods=["GET"])
 async def wind(request: Request) -> Response:
     """Serve the forecast over plain HTTP.
@@ -62,7 +79,8 @@ async def wind(request: Request) -> Response:
     """
     as_json = request.query_params.get("format") == "json"
     try:
-        report = await forecaster.report(request.query_params.get("date"))
+        day = request.query_params.get("date")
+        report = await (forecaster.report(day) if day else forecaster.outlook())
     except ForecastError as error:
         # The message is still speakable, so Siri reads out the problem instead of failing.
         if as_json:

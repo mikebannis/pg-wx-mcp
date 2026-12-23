@@ -33,6 +33,12 @@ SPOKEN_NAMES = {"HRRR": "H-triple-R"}
 SURFACE_HEIGHTS_M = (10, 80)
 GUSTY_SPREAD_MPH = 7
 ALOFT_ALTITUDES_FT = (8000, 10000, 12000)
+STRONG_MPH = 15
+# Sustained wind above this rules a day out. Gusts are reported but never judged.
+MAX_FLYABLE_MPH = 20
+# Launch faces northeast.
+GOOD_DIRECTIONS = {"northeast", "east", "southeast"}
+MAYBE_DIRECTIONS = {"north", "south"}
 FORECAST_DAYS = 5
 CACHE_SECONDS = 600
 TIMEOUT_SECONDS = 15
@@ -151,6 +157,50 @@ class WindReport:
     valid_time: str
     altitude_ft: int
     winds: list[ModelWind] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class DayOutlook:
+    """Whether one day looks flyable.
+
+    :param date: Local date, YYYY-MM-DD.
+    :param verdict: "flyable", "maybe" or "not flyable", judged on direction and sustained speed.
+    :param models_disagree: Whether one model rules the day out and another doesn't.
+    :param winds: One entry per model.
+    """
+
+    date: str
+    verdict: str
+    models_disagree: bool
+    winds: list[ModelWind]
+
+
+@dataclass(frozen=True)
+class Outlook:
+    """Flyability of every day the models reach.
+
+    :param summary: Plain sentences suitable for reading aloud.
+    :param site: Launch name.
+    :param days: One entry per day, soonest first.
+    """
+
+    summary: str
+    site: str
+    days: list[DayOutlook]
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Everything needed to answer a question right now.
+
+    :param now: Current local time at the launch.
+    :param sunset: Today's sunset at the launch.
+    :param fetched: Data per model in `MODELS` order, None where the fetch failed.
+    """
+
+    now: datetime
+    sunset: datetime
+    fetched: list[ModelData | None]
 
 
 def compass_name(degrees: float, points: int = 16) -> str:
@@ -323,7 +373,7 @@ def describe_overall(winds: list[ModelWind]) -> str | None:
     if speed == 0:
         phrase = "calm"
     else:
-        strength = "light" if speed < 7 else "medium" if speed <= 15 else "strong"
+        strength = "light" if speed < 7 else "medium" if speed <= STRONG_MPH else "strong"
         phrase = f"{strength} {compass_name(strongest.direction_deg, points=8)}"
     # Compare the gust with the surface wind, not the launch wind: both are at the same height,
     # so the gap shows gustiness rather than the change in wind with altitude.
@@ -373,6 +423,127 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
             parts.append(f"{name} {wind.problem}.")
         else:
             parts.append(f"{name}: {describe_model(wind)}.")
+    return " ".join(parts)
+
+
+def judge_wind(wind: Wind) -> str:
+    """Rate one wind by direction and sustained speed.
+
+    :param wind: Wind to rate.
+    :return: "flyable", "maybe" or "not flyable".
+    """
+    if wind.speed_mph > MAX_FLYABLE_MPH:
+        return "not flyable"
+    direction = compass_name(wind.direction_deg, points=8)
+    # A calm wind has no meaningful direction, so it can't rule a day out.
+    if wind.speed_mph == 0 or direction in GOOD_DIRECTIONS:
+        return "flyable"
+    return "maybe" if direction in MAYBE_DIRECTIONS else "not flyable"
+
+
+def judge_model(wind: ModelWind) -> str:
+    """Rate one model's forecast.
+
+    :param wind: A model that has a forecast.
+    :return: "flyable", "maybe" or "not flyable".
+    """
+    # Take the worse of surface and launch altitude. An east surface wind under a west wind
+    # aloft puts launch in the lee, and the 6800 ft wind is the one nearest launch height, so a
+    # good surface wind alone isn't enough.
+    verdicts = {judge_wind(w) for w in (wind.surface, wind.launch) if w}
+    return next(v for v in ("not flyable", "maybe", "flyable") if v in verdicts)
+
+
+def judge_day(day: date, winds: list[ModelWind]) -> DayOutlook:
+    """Combine the models into one verdict.
+
+    :param day: Local day.
+    :param winds: One entry per model, at least one with a forecast.
+    :return: The day's outlook.
+    """
+    verdicts = {judge_model(wind) for wind in winds if wind.launch}
+    disagree = "not flyable" in verdicts and len(verdicts) > 1
+    verdict = verdicts.pop() if len(verdicts) == 1 else "maybe"
+    return DayOutlook(day.isoformat(), verdict, disagree, winds)
+
+
+def describe_flying_wind(wind: ModelWind) -> str:
+    """Phrase one model's wind for the outlook, such as "northeast 5 gusting 12".
+
+    :param wind: A model that has a forecast.
+    :return: Surface wind and gust, plus the launch-altitude wind when it changes the picture.
+    """
+    if wind.surface is None:
+        return f"{describe_wind(wind.launch)} at {wind.launch.altitude_ft}"
+    phrase = describe_wind(wind.surface)
+    if wind.surface_gust_mph is not None and wind.surface_gust_mph > wind.surface.speed_mph:
+        phrase += f" gusting {wind.surface_gust_mph}"
+    # Mention the higher wind only when the surface numbers would mislead without it.
+    differs = judge_wind(wind.launch) != judge_wind(wind.surface)
+    if differs or wind.launch.speed_mph > STRONG_MPH:
+        phrase += f", with {describe_wind(wind.launch)} at {wind.launch.altitude_ft}"
+    return phrase
+
+
+def join_words(words: list[str]) -> str:
+    """Join words as in speech.
+
+    :param words: At least one word.
+    :return: Text such as "Friday, Saturday and Sunday".
+    """
+    return " and ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
+
+
+def summarize_outlook(days: list[DayOutlook], now: datetime) -> str:
+    """Write the spoken outlook.
+
+    :param days: Outlook per day, soonest first; at least one.
+    :param now: Current local time at the launch.
+    :return: Plain sentences listing the possible days and their winds.
+    """
+
+    def name(outlook: DayOutlook) -> str:
+        day = date.fromisoformat(outlook.date)
+        return {0: "today", 1: "tomorrow"}.get((day - now.date()).days, day.strftime("%A"))
+
+    def sentence(text: str) -> str:
+        return text[0].upper() + text[1:] + "."
+
+    flyable = [day for day in days if day.verdict == "flyable"]
+    maybe = [day for day in days if day.verdict == "maybe"]
+    parts = []
+    if flyable:
+        verb = "is" if len(flyable) == 1 else "are"
+        parts.append(sentence(f"{join_words([name(day) for day in flyable])} {verb} flyable"))
+    elif len(days) == 1:
+        parts.append(sentence(f"{name(days[0])} is not {'clearly ' if maybe else ''}flyable"))
+    else:
+        clearly = "clearly " if maybe else ""
+        parts.append(f"None of the next {len(days)} days are {clearly}flyable.")
+    if maybe:
+        verb = "is a maybe" if len(maybe) == 1 else "are maybes"
+        parts.append(sentence(f"{join_words([name(day) for day in maybe])} {verb}"))
+
+    for day in days:
+        if day.verdict == "not flyable":
+            continue
+        usable = [wind for wind in day.winds if wind.launch]
+        if day.models_disagree:
+            views = [
+                f"{SPOKEN_NAMES.get(w.model, w.model)} {describe_flying_wind(w)}" for w in usable
+            ]
+            parts.append(sentence(f"{name(day)}, models disagree: {'; '.join(views)}"))
+        else:
+            # Quote the windiest model, so a mild forecast never hides a strong one.
+            windiest = max(
+                usable,
+                key=lambda w: max(
+                    w.launch.speed_mph,
+                    w.surface.speed_mph if w.surface else 0,
+                    w.surface_gust_mph or 0,
+                ),
+            )
+            parts.append(sentence(f"{name(day)} is {describe_flying_wind(windiest)}"))
     return " ".join(parts)
 
 
@@ -456,6 +627,28 @@ class Forecaster:
         self._cache[(site, model_id)] = (time.monotonic(), data)
         return data
 
+    async def _snapshot(self, site: Site, now: datetime | None) -> Snapshot:
+        """Load every model along with the local time and sunset.
+
+        :param site: Launch to load.
+        :param now: Current time, or None to use the clock.
+        :return: The loaded data.
+        """
+        now = (now or datetime.now(ZoneInfo(site.timezone))).astimezone(ZoneInfo(site.timezone))
+        # The lock makes simultaneous first requests share one fetch instead of each hitting
+        # Open-Meteo.
+        async with self._lock:
+            fetched = await asyncio.gather(*(self._fetch(site, m) for m in MODELS.values()))
+
+        for data in fetched:
+            if data:
+                daily = data.forecast["daily"]
+                sunset = dict(zip(daily["time"], daily["sunset"])).get(now.date().isoformat())
+                if sunset:
+                    sunset_time = datetime.fromisoformat(sunset).replace(tzinfo=now.tzinfo)
+                    return Snapshot(now, sunset_time, fetched)
+        raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
+
     async def report(
         self, requested_day: str | None = None, site: Site = LOOKOUT, now: datetime | None = None
     ) -> WindReport:
@@ -466,24 +659,10 @@ class Forecaster:
         :param now: Current time, overridable for tests.
         :return: Winds from every model plus a spoken summary.
         """
-        now = (now or datetime.now(ZoneInfo(site.timezone))).astimezone(ZoneInfo(site.timezone))
-        # The lock makes simultaneous first requests share one fetch instead of each hitting
-        # Open-Meteo.
-        async with self._lock:
-            fetched = await asyncio.gather(*(self._fetch(site, m) for m in MODELS.values()))
-
-        sunset = None
-        for data in fetched:
-            if data:
-                daily = data.forecast["daily"]
-                sunsets = dict(zip(daily["time"], daily["sunset"]))
-                sunset = sunset or sunsets.get(now.date().isoformat())
-        if sunset is None:
-            raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
-
-        sunset_time = datetime.fromisoformat(sunset).replace(tzinfo=now.tzinfo)
-        day = choose_day(requested_day, now, sunset_time)
-        winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
+        snapshot = await self._snapshot(site, now)
+        now = snapshot.now
+        day = choose_day(requested_day, now, snapshot.sunset)
+        winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, snapshot.fetched)]
         return WindReport(
             summary=summarize(site, day, now, winds),
             site=site.name,
@@ -493,3 +672,26 @@ class Forecaster:
             altitude_ft=site.altitude_ft,
             winds=winds,
         )
+
+    async def outlook(self, site: Site = LOOKOUT, now: datetime | None = None) -> Outlook:
+        """Answer "which days may be flyable?" as far out as the models reach.
+
+        :param site: Launch, altitude and hour of interest.
+        :param now: Current time, overridable for tests.
+        :return: A verdict per day plus a spoken summary.
+        """
+        snapshot = await self._snapshot(site, now)
+        first = choose_day(None, snapshot.now, snapshot.sunset)
+        days = []
+        for offset in range(FORECAST_DAYS):
+            day = first + timedelta(days=offset)
+            winds = [
+                read_wind(name, data, site, day) for name, data in zip(MODELS, snapshot.fetched)
+            ]
+            # RRFS reaches furthest, so in practice this stops where RRFS does.
+            if not any(wind.launch for wind in winds):
+                break
+            days.append(judge_day(day, winds))
+        if not days:
+            raise ForecastError("The models have no forecast yet. Try again later.")
+        return Outlook(summarize_outlook(days, snapshot.now), site.name, days)

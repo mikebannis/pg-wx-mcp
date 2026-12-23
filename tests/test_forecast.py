@@ -12,7 +12,8 @@ import pytest
 
 from forecast import (
     MODELS, Forecaster, ForecastError, Level, ModelWind, Wind, build_profile, choose_day, compass_name,
-    describe_model, describe_overall, interpolate,
+    describe_model, describe_overall, interpolate, judge_day,
+    summarize_outlook,
 )
 
 DENVER = ZoneInfo("America/Denver")
@@ -205,3 +206,77 @@ def test_gusty_compares_gust_with_surface_wind():
     gusty = model_wind((360, 28), surface=(210, 5), gust=13)
     assert describe_overall([steady]) == "light north"
     assert describe_overall([steady, gusty]) == "strong north, gusty"
+
+
+GOOD = model_wind((60, 8), surface=(45, 5), gust=12)
+MAYBE = model_wind((180, 4), surface=(180, 3), gust=6)
+BAD = model_wind((290, 28), surface=(270, 10), gust=30)
+NO_DATA = ModelWind("X", problem="has no forecast for that time yet")
+
+
+@pytest.mark.parametrize(
+    ("degrees", "verdict"),
+    [(0, "maybe"), (45, "flyable"), (90, "flyable"), (135, "flyable"), (180, "maybe"),
+     (225, "not flyable"), (270, "not flyable"), (315, "not flyable")],
+)
+def test_verdict_by_direction(degrees, verdict):
+    winds = [model_wind((degrees, 5), surface=(degrees, 5))]
+    assert judge_day(date(2026, 12, 25), winds).verdict == verdict
+
+
+def test_west_wind_aloft_rules_out_a_good_surface_wind():
+    winds = [model_wind((270, 20), surface=(90, 5))]
+    assert judge_day(date(2026, 12, 25), winds).verdict == "not flyable"
+
+
+@pytest.mark.parametrize(
+    ("surface", "launch", "gust", "verdict"),
+    [(20, 20, 45, "flyable"), (21, 10, 25, "not flyable"), (10, 21, 15, "not flyable")],
+)
+def test_verdict_by_sustained_speed(surface, launch, gust, verdict):
+    winds = [model_wind((90, launch), surface=(90, surface), gust=gust)]
+    assert judge_day(date(2026, 12, 25), winds).verdict == verdict
+
+
+def outlook_text(*days) -> str:
+    """Summarize days starting tomorrow (Thursday, December 24).
+
+    :param days: Model winds for each day.
+    :return: Spoken outlook.
+    """
+    outlooks = [judge_day(date(2026, 12, 24 + i), list(winds)) for i, winds in enumerate(days)]
+    return summarize_outlook(outlooks, MORNING)
+
+
+def test_outlook_wording():
+    assert outlook_text([BAD], [BAD], [BAD]) == "None of the next 3 days are flyable."
+    assert outlook_text([BAD], [GOOD, NO_DATA], [BAD], [GOOD]) == (
+        "Friday and Sunday are flyable."
+        " Friday is northeast 5 gusting 12. Sunday is northeast 5 gusting 12."
+    )
+    assert outlook_text([GOOD], [MAYBE]) == (
+        "Tomorrow is flyable. Friday is a maybe."
+        " Tomorrow is northeast 5 gusting 12. Friday is south 3 gusting 6."
+    )
+    assert outlook_text([BAD], [MAYBE]) == (
+        "None of the next 2 days are clearly flyable. Friday is a maybe."
+        " Friday is south 3 gusting 6."
+    )
+
+
+def test_outlook_reports_model_disagreement():
+    assert "Friday, models disagree: M northeast 5 gusting 12; M west 10 gusting 30" in (
+        outlook_text([BAD], [GOOD, BAD])
+    )
+
+
+def test_outlook_mentions_strong_wind_at_launch_altitude():
+    windy = model_wind((60, 18), surface=(45, 5), gust=12)
+    assert "northeast 5 gusting 12, with northeast 18 at 6800." in outlook_text([windy])
+
+
+def test_outlook_covers_days_until_rrfs_ends():
+    outlook = asyncio.run(make_forecaster().outlook(now=MORNING))
+    assert [day.date for day in outlook.days] == ["2026-12-23", "2026-12-24", "2026-12-25"]
+    after_sunset = asyncio.run(make_forecaster().outlook(now=SUNSET))
+    assert after_sunset.days[0].date == "2026-12-24"
