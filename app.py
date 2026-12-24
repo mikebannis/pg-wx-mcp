@@ -27,8 +27,8 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from forecast import (
-    COMPASS, GUSTY_SPREAD_MPH, SITES, Forecaster, ForecastError, History, Outlook, Site, WindReport,
-    find_site,
+    GUSTY_SPREAD_MPH, SITES, Arc, Forecaster, ForecastError, History, Launch, Outlook, Site,
+    WindReport, find_site,
 )
 
 PREFIX = "/pg-wx-mcp"
@@ -49,8 +49,8 @@ mcp = MCPServer(
 class SiteLimits:
     """What makes a day flyable at a site. Directions are where the wind blows from.
 
-    :param good_directions: Flyable directions.
-    :param maybe_directions: Directions that make a day a maybe. Any not listed rule it out.
+    :param launches: Each launch's good and maybe directions, as clockwise ranges in degrees. Good
+        wins where they overlap, and any direction in neither rules that launch out.
     :param max_sustained_mph: Sustained wind above this rules a day out.
     :param aloft_warning_directions: Directions above launch that earn a warning.
     :param aloft_warning_mph: Speed at or above which those directions earn a warning.
@@ -58,10 +58,9 @@ class SiteLimits:
     :param gusty_spread_mph: Surface gusts more than this above the surface wind count as gusty.
     """
 
-    good_directions: list[str]
-    maybe_directions: list[str]
+    launches: list[Launch]
     max_sustained_mph: int
-    aloft_warning_directions: list[str]
+    aloft_warning_directions: list[Arc]
     aloft_warning_mph: int
     aloft_altitudes_ft: list[int]
     gusty_spread_mph: int
@@ -79,6 +78,8 @@ class SiteInfo:
     :param hour: Local hour (0-23) that days are judged on.
     :param timezone: IANA timezone of the launch.
     :param limits: The limits its verdicts use.
+    :param info_url: The local club's page about the site.
+    :param notes: What a pilot should know that the verdict doesn't cover.
     """
 
     key: str
@@ -89,6 +90,8 @@ class SiteInfo:
     hour: int
     timezone: str
     limits: SiteLimits
+    info_url: str
+    notes: str
 
 
 def describe_site(site: Site) -> SiteInfo:
@@ -97,10 +100,6 @@ def describe_site(site: Site) -> SiteInfo:
     :param site: Site to describe.
     :return: Its location, judging hour and limits.
     """
-
-    def in_order(directions: frozenset[str]) -> list[str]:
-        return [name for name in COMPASS if name in directions]
-
     return SiteInfo(
         key=site.key,
         name=site.name,
@@ -110,14 +109,15 @@ def describe_site(site: Site) -> SiteInfo:
         hour=site.hour,
         timezone=site.timezone,
         limits=SiteLimits(
-            good_directions=in_order(site.good_directions),
-            maybe_directions=in_order(site.maybe_directions),
+            launches=list(site.launches),
             max_sustained_mph=site.max_mph,
-            aloft_warning_directions=in_order(site.aloft_warning_directions),
+            aloft_warning_directions=list(site.aloft_warning_directions),
             aloft_warning_mph=site.aloft_warning_mph,
             aloft_altitudes_ft=list(site.aloft_altitudes_ft),
             gusty_spread_mph=GUSTY_SPREAD_MPH,
         ),
+        info_url=site.info_url,
+        notes=site.notes,
     )
 
 
@@ -125,10 +125,12 @@ def describe_site(site: Site) -> SiteInfo:
 async def list_sites() -> list[SiteInfo]:
     """List every paragliding launch the other tools can forecast, and the limits each is judged by.
 
-    Each model is judged on the worse of its surface and launch-altitude winds. If one model rules a
-    day out and another doesn't, the day is a maybe. Gusts and wind aloft only add warnings.
+    A day is as good as its best launch. Each model is judged on the worse of its surface and
+    launch-altitude winds. If one model rules a
+    launch out and another doesn't, it is a maybe. Gusts and wind aloft only add warnings. Pass on
+    a site's `notes` when they matter, and point to its `info_url` for access and local rules.
 
-    :return: Each site's key, name, location, judging hour and limits.
+    :return: Each site's key, name, location, judging hour, limits, notes and club page.
     """
     return [describe_site(site) for site in SITES.values()]
 
@@ -159,7 +161,8 @@ async def get_flyable_days(site: str) -> Outlook:
 
     Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses the
     site's own limits on wind direction and sustained speed, which list_sites returns, and `reasons`
-    says which model, height and limit kept a day from being flyable. It does not judge gusts, storms or
+    says which model, height and limit kept a day from being flyable. `launches` says which launch
+    suits each day. It does not judge gusts, storms or
     clouds, so point out gusty days. `aloft_warning` is the lowest wind above launch that the site
     warns about, if any; it doesn't change the verdict.
 
