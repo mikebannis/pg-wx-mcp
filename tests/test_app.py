@@ -93,7 +93,7 @@ def test_rate_limit():
 def test_unknown_or_missing_site(client):
     missing = client.get("/pg-wx-mcp/flyable")
     assert (missing.status_code, missing.text) == (
-        400, "I need a site. Choose from: lookout-golden."
+        400, f"I need a site. Choose from: {', '.join(app_module.SITES)}."
     )
     assert "I don't know that site" in client.get("/pg-wx-mcp/flyable?site=nope").text
     result = call_tool(client, {"site": "nope"}).json()["result"]
@@ -107,19 +107,13 @@ def test_list_sites_covers_every_site(client):
     result = client.post("/pg-wx-mcp/mcp", json=body, headers=accept).json()["result"]
     sites = result["structuredContent"]["result"]
     assert [site["key"] for site in sites] == list(app_module.SITES)
-    assert sites[0] == {
-        "key": "lookout-golden", "name": "Lookout Mountain", "latitude": 39.746229,
-        "longitude": -105.240379, "altitude_ft": 6800, "hour": 12, "timezone": "America/Denver",
-        "limits": {
-            "good_directions": ["northeast", "east", "southeast"],
-            "maybe_directions": ["north", "south"],
-            "max_sustained_mph": 20,
-            "aloft_warning_directions": ["southwest", "west", "northwest"],
-            "aloft_warning_mph": 20,
-            "aloft_altitudes_ft": [7000, 8000, 9000, 10000, 11000, 12000],
-            "gusty_spread_mph": 7,
-        },
-    }
+    lookout = sites[0]
+    assert (lookout["altitude_ft"], lookout["hour"], lookout["timezone"]) == (
+        6800, 12, "America/Denver"
+    )
+    assert lookout["info_url"].endswith("golden---lookout-mountain")
+    assert lookout["limits"]["max_sustained_mph"] == 15
+    assert lookout["limits"]["good_directions"] == [{"start_deg": 23, "end_deg": 112}]
 
 
 def test_server_reports_its_version(client):

@@ -1,6 +1,6 @@
 # pg-wx-mcp
 
-Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. The only site so far is `lookout-golden`: Lookout Mountain in Golden, CO, judged on noon wind.
+Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers five Colorado sites, all judged on noon wind: `lookout-golden`, `boulder`, `mt-herman`, `kenosha-pass` and `loveland-pass`.
 
 Data comes from [Open-Meteo](https://open-meteo.com/), whose free tier is for non-commercial use.
 
@@ -26,17 +26,17 @@ Past dates use Open-Meteo's archive of the same models, back to March 23, 2021 f
 
 ## How days are judged
 
-Each site has its own limits. For Lookout, NE, E and SE wind is flyable, N and S is maybe, and SW, W, NW or anything over 20 mph sustained is not. The worse of the surface and 6800' winds counts. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged.
+Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmhpa.org/flying-sites) using the paraglider speeds. For Lookout, NE and E wind is flyable, N and SE is maybe, and S, SW, W, NW or anything over 15 mph sustained is not. The worse of the surface and launch-altitude winds counts. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged.
 
-If either model has SW, W or NW wind of 20 mph or more between 7,000' and 12,000' on a listed day, the reply adds the lowest altitude where that happens, such as "but wind at 10k is west 21". It doesn't change the verdict.
+Strong wind aloft adds a warning with the lowest altitude where it happens. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for Kenosha and Loveland, wind from any direction up to 18,000'. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
 
-The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 20 mph limit". The `list_sites` tool returns each site's limits.
+The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 15 mph limit". The `list_sites` tool returns each site's limits.
 
 "Surface" is 10 m above the model's own ground. The models smooth the hill, so for Lookout that is roughly 6000' in HRRR and 6400' in RRFS, well below launch.
 
 ## Add a site
 
-In `forecast.py`, define a `Site` like `LOOKOUT` and add it to `SITES`. HRRR and RRFS only cover the continental US and nearby areas.
+In `forecast.py`, define a `Site` like `LOOKOUT` and add it to `SITES`. Directions are ranges in degrees, clockwise, so `Arc(338, 22)` crosses north. HRRR and RRFS only cover the continental US and nearby areas.
 
 Run the tests with `uv run pytest`.
 

@@ -31,7 +31,7 @@ HISTORY_URL = "https://historical-forecast-api.open-meteo.com/v1/forecast"
 META_URL = "https://api.open-meteo.com/data/{model}/static/meta.json"
 MODELS = {"HRRR": "ncep_hrrr_conus", "RRFS": "ncep_rrfs_conus"}
 PRESSURE_LEVELS_HPA = (
-    1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 725, 700, 650, 600,
+    1000, 975, 950, 925, 900, 875, 850, 825, 800, 775, 750, 725, 700, 650, 600, 550, 500, 450,
 )
 # How to say model names that a speech engine would otherwise mangle.
 SPOKEN_NAMES = {"HRRR": "H-triple-R"}
@@ -62,11 +62,39 @@ class ForecastError(Exception):
 
 
 @dataclass(frozen=True)
+class Arc:
+    """A range of wind directions, clockwise and inclusive.
+
+    :param start_deg: First direction in degrees.
+    :param end_deg: Last direction in degrees. Less than the start if the range crosses north.
+    """
+
+    start_deg: int
+    end_deg: int
+
+
+def in_arcs(degrees: float, arcs: tuple[Arc, ...]) -> bool:
+    """Check whether a direction falls in any of several ranges.
+
+    :param degrees: Direction in degrees.
+    :param arcs: Ranges to check.
+    :return: True if at least one range contains the direction.
+    """
+    for arc in arcs:
+        # Measure clockwise from the start, so ranges that cross north work like any other.
+        width = arc.end_deg - arc.start_deg
+        if width < 0:
+            width += 360
+        if (degrees - arc.start_deg) % 360 <= width:
+            return True
+    return False
+
+
+@dataclass(frozen=True)
 class Site:
     """A launch, when to look at it, and what makes it flyable.
 
-    Directions are 8-point compass names. Any direction that is neither good nor maybe rules a day
-    out.
+    Directions are where the wind blows from. One that is neither good nor maybe rules a day out.
 
     :param key: Short name used in addresses and tool calls.
     :param name: Human-readable launch name.
@@ -76,11 +104,13 @@ class Site:
     :param altitude_ft: Altitude above sea level to report wind at, near launch height.
     :param hour: Local hour (0-23) to report wind for.
     :param good_directions: Wind directions that suit launch.
-    :param maybe_directions: Wind directions that might work.
+    :param maybe_directions: Wind directions that might work. Good wins where they overlap.
     :param max_mph: Sustained wind above this rules a day out. Gusts are reported, never judged.
     :param aloft_altitudes_ft: Altitudes above launch to report, lowest first.
     :param aloft_warning_directions: Directions aloft that deserve a warning.
     :param aloft_warning_mph: Speed aloft at which those directions deserve a warning.
+    :param info_url: The local club's page about the site.
+    :param notes: What a pilot should know that the verdict doesn't cover.
     """
 
     key: str
@@ -90,13 +120,21 @@ class Site:
     timezone: str
     altitude_ft: int
     hour: int
-    good_directions: frozenset[str]
-    maybe_directions: frozenset[str]
+    good_directions: tuple[Arc, ...]
+    maybe_directions: tuple[Arc, ...]
     max_mph: int
     aloft_altitudes_ft: tuple[int, ...]
-    aloft_warning_directions: frozenset[str]
+    aloft_warning_directions: tuple[Arc, ...]
     aloft_warning_mph: int
+    info_url: str
+    notes: str
 
+
+# Limits follow each site's page at rmhpa.org, using the paraglider speeds. Where a page names
+# compass points instead of degrees, each point covers its 45 degree sector.
+ANY_DIRECTION = (Arc(0, 360),)
+# Along the Front Range, west wind comes over the mountains behind launch and can rotor.
+FRONT_RANGE_LEE = (Arc(203, 337),)
 
 LOOKOUT = Site(
     key="lookout-golden",
@@ -106,16 +144,100 @@ LOOKOUT = Site(
     timezone="America/Denver",
     altitude_ft=6800,
     hour=12,
-    # Launch faces northeast.
-    good_directions=frozenset({"northeast", "east", "southeast"}),
-    maybe_directions=frozenset({"north", "south"}),
-    max_mph=20,
-    aloft_altitudes_ft=(7000, 8000, 9000, 10000, 11000, 12000),
-    # West wind comes over the mountains behind launch.
-    aloft_warning_directions=frozenset({"southwest", "west", "northwest"}),
+    good_directions=(Arc(23, 112),),
+    # North can be turbulent just after takeoff. Southeast is poor, and dangerous when strong.
+    maybe_directions=(Arc(338, 22), Arc(113, 157)),
+    max_mph=15,
+    aloft_altitudes_ft=(7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000),
+    aloft_warning_directions=FRONT_RANGE_LEE,
     aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/golden---lookout-mountain",
+    notes="The club calls strong southeast wind, and any south or west wind, critically dangerous "
+    "here. Midday is strongly thermic, with frequent thunderstorms from May to August.",
 )
-SITES = {site.key: site for site in (LOOKOUT,)}
+
+BOULDER = Site(
+    key="boulder",
+    name="Boulder Wonderland",
+    latitude=40.0562,
+    longitude=-105.3000,
+    timezone="America/Denver",
+    altitude_ft=6300,
+    hour=12,
+    good_directions=(Arc(34, 157),),
+    # A tree on Upper launch can cause rotor in north-northeast wind.
+    maybe_directions=(Arc(11, 33),),
+    max_mph=15,
+    aloft_altitudes_ft=(7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000),
+    aloft_warning_directions=FRONT_RANGE_LEE,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/boulder---wonderland",
+    notes="Judged at noon, when the club says only advanced pilots should launch. Mornings and "
+    "late afternoons are gentler. Thunderstorms are common in flying season.",
+)
+
+MT_HERMAN = Site(
+    key="mt-herman",
+    name="Mt. Herman",
+    latitude=39.0814,
+    longitude=-104.9259,
+    timezone="America/Denver",
+    altitude_ft=9000,
+    hour=12,
+    # The club page gives two ranges for the north launch. Both call 40-75 ideal, so the rest of
+    # the wider one, which reaches into the experts-only south launch's range, is a maybe.
+    good_directions=(Arc(40, 75),),
+    maybe_directions=(Arc(20, 160),),
+    max_mph=10,
+    aloft_altitudes_ft=(10000, 11000, 12000, 13000, 14000),
+    aloft_warning_directions=FRONT_RANGE_LEE,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/mt.-herman",
+    notes="Do not use the north launch in south wind. The south launch is only for pilots very "
+    "experienced here. Midday can be very turbulent in spring and summer, and is for P3 and up.",
+)
+
+KENOSHA = Site(
+    key="kenosha-pass",
+    name="Kenosha Pass",
+    latitude=39.4144,
+    longitude=-105.7730,
+    timezone="America/Denver",
+    altitude_ft=10400,
+    hour=12,
+    good_directions=(Arc(147, 213),),
+    # The club likes southwest wind aloft but lists only south-southeast to south-southwest slopes.
+    maybe_directions=(Arc(214, 247),),
+    max_mph=10,
+    aloft_altitudes_ft=(11000, 12000, 13000, 14000, 15000, 16000, 17000, 18000),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/kenosha-pass",
+    notes="The club wants light winds up to at least 18,000 ft and at least 3 mph on launch. "
+    "Valley wind can build very quickly and thunderstorms are a serious concern. Private land "
+    "borders the landing zone.",
+)
+
+LOVELAND = Site(
+    key="loveland-pass",
+    name="Loveland Pass",
+    latitude=39.6675,
+    longitude=-105.8647,
+    timezone="America/Denver",
+    altitude_ft=12850,
+    hour=12,
+    good_directions=(Arc(220, 320),),
+    maybe_directions=(Arc(190, 340),),
+    max_mph=10,
+    aloft_altitudes_ft=(13000, 14000, 15000, 16000, 17000, 18000),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/loveland-pass",
+    notes="Judged at noon, but most often flown around sunset. The club says to consider it only "
+    "when winds aloft are very low.",
+)
+
+SITES = {site.key: site for site in (LOOKOUT, BOULDER, MT_HERMAN, KENOSHA, LOVELAND)}
 
 
 def find_site(key: str | None) -> Site:
@@ -569,11 +691,11 @@ def find_problems(wind: Wind, site: Site) -> list[Problem]:
     if wind.speed_mph > site.max_mph:
         reason = f"is {wind.speed_mph} mph, over the {site.max_mph} mph limit"
         problems.append(Problem("not flyable", reason))
-    direction = compass_name(wind.direction_deg, points=8)
     # A calm wind has no meaningful direction, so it can't rule a day out.
-    if wind.speed_mph > 0 and direction not in site.good_directions:
+    if wind.speed_mph > 0 and not in_arcs(wind.direction_deg, site.good_directions):
+        direction = compass_name(wind.direction_deg, points=8)
         described = f"is {direction} ({wind.direction_deg} degrees)"
-        if direction in site.maybe_directions:
+        if in_arcs(wind.direction_deg, site.maybe_directions):
             problems.append(Problem("maybe", f"{described}, which is only a maybe"))
         else:
             problems.append(Problem("not flyable", f"{described}, which is not flyable"))
@@ -635,7 +757,7 @@ def find_aloft_warning(winds: list[ModelWind], site: Site) -> Wind | None:
         for model in winds
         for wind in model.aloft
         if wind.speed_mph >= site.aloft_warning_mph
-        and compass_name(wind.direction_deg, points=8) in site.aloft_warning_directions
+        and in_arcs(wind.direction_deg, site.aloft_warning_directions)
     ]
     return min(matches, key=lambda w: (w.altitude_ft, -w.speed_mph), default=None)
 

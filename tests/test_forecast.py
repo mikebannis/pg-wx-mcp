@@ -12,8 +12,8 @@ import httpx
 import pytest
 
 from forecast import (
-    LOOKOUT, MODELS, Forecaster, ForecastError, Level, ModelData, ModelWind, Wind, build_profile,
-    choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, interpolate,
+    LOOKOUT, MODELS, SITES, Arc, Forecaster, ForecastError, Level, ModelData, ModelWind, Wind, build_profile,
+    choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, find_site, in_arcs, interpolate,
     judge_day, summarize_outlook,
 )
 
@@ -27,6 +27,10 @@ FIXTURES = {
 # The saved responses predate gusts, so add a recognizable value for the hour the tests check.
 for _fixture in FIXTURES.values():
     _hourly = _fixture["hourly"]
+    # They also predate the highest levels, which the models can leave empty anyway.
+    for _level in (550, 500, 450):
+        for _name in ("wind_speed", "wind_direction", "geopotential_height"):
+            _hourly[f"{_name}_{_level}hPa"] = [None] * len(_hourly["time"])
     _hourly["wind_gusts_10m"] = [
         25.1 if t == "2026-12-24T12:00" else 1.0 for t in _hourly["time"]
     ]
@@ -147,7 +151,9 @@ def test_report_uses_both_models():
     assert rrfs.launch == Wind(275, "west", 31, 6800)
     assert hrrr.surface == Wind(213, "south-southwest", 5, 6014)
     assert hrrr.surface_gust_mph == 25
-    assert [wind.altitude_ft for wind in hrrr.aloft] == [7000, 8000, 9000, 10000, 11000, 12000]
+    assert [wind.altitude_ft for wind in hrrr.aloft] == [
+        7000, 8000, 9000, 10000, 11000, 12000, 13000
+    ]
     assert report.valid_time == "2026-12-24T12:00:00-07:00"
     assert report.summary == (
         "Tomorrow at noon: strong west, gusty."
@@ -229,14 +235,14 @@ def test_gusty_compares_gust_with_surface_wind():
 
 
 GOOD = model_wind((60, 8), surface=(45, 5), gust=12)
-MAYBE = model_wind((180, 4), surface=(180, 3), gust=6)
+MAYBE = model_wind((360, 4), surface=(360, 3), gust=6)
 BAD = model_wind((290, 28), surface=(270, 10), gust=30)
 NO_DATA = ModelWind("X", problem="has no forecast for that time yet")
 
 
 @pytest.mark.parametrize(
     ("degrees", "verdict"),
-    [(0, "maybe"), (45, "flyable"), (90, "flyable"), (135, "flyable"), (180, "maybe"),
+    [(0, "maybe"), (45, "flyable"), (90, "flyable"), (135, "maybe"), (180, "not flyable"),
      (225, "not flyable"), (270, "not flyable"), (315, "not flyable")],
 )
 def test_verdict_by_direction(degrees, verdict):
@@ -251,21 +257,22 @@ def test_west_wind_aloft_rules_out_a_good_surface_wind():
 
 @pytest.mark.parametrize(
     ("surface", "launch", "gust", "verdict"),
-    [(20, 20, 45, "flyable"), (21, 10, 25, "not flyable"), (10, 21, 15, "not flyable")],
+    [(15, 15, 45, "flyable"), (16, 10, 25, "not flyable"), (10, 16, 15, "not flyable")],
 )
 def test_verdict_by_sustained_speed(surface, launch, gust, verdict):
     winds = [model_wind((90, launch), surface=(90, surface), gust=gust)]
     assert judge_day(date(2026, 12, 25), winds, LOOKOUT).verdict == verdict
 
 
-def outlook_text(*days) -> str:
+def outlook_text(*days, site=LOOKOUT) -> str:
     """Summarize days starting tomorrow (Thursday, December 24).
 
     :param days: Model winds for each day.
+    :param site: Launch whose rules apply.
     :return: Spoken outlook.
     """
-    outlooks = [judge_day(date(2026, 12, 24 + i), list(winds), LOOKOUT) for i, winds in enumerate(days)]
-    return summarize_outlook(outlooks, MORNING, LOOKOUT)
+    outlooks = [judge_day(date(2026, 12, 24 + i), list(winds), site) for i, winds in enumerate(days)]
+    return summarize_outlook(outlooks, MORNING, site)
 
 
 def test_outlook_wording():
@@ -276,11 +283,11 @@ def test_outlook_wording():
     )
     assert outlook_text([GOOD], [MAYBE]) == (
         "Tomorrow is flyable. Friday is a maybe."
-        " Tomorrow is northeast 5 gusting 12. Friday is south 3 gusting 6."
+        " Tomorrow is northeast 5 gusting 12. Friday is north 3 gusting 6."
     )
     assert outlook_text([BAD], [MAYBE]) == (
         "None of the next 2 days are clearly flyable. Friday is a maybe."
-        " Friday is south 3 gusting 6."
+        " Friday is north 3 gusting 6."
     )
 
 
@@ -292,7 +299,9 @@ def test_outlook_reports_model_disagreement():
 
 def test_outlook_mentions_strong_wind_at_launch_altitude():
     windy = model_wind((60, 18), surface=(45, 5), gust=12)
-    assert "northeast 5 gusting 12, with northeast 18 at 6800." in outlook_text([windy])
+    assert "northeast 5 gusting 12, with northeast 18 at 6800." in (
+        outlook_text([windy], site=dataclasses.replace(LOOKOUT, max_mph=20))
+    )
 
 
 def test_outlook_covers_days_until_rrfs_ends():
@@ -338,7 +347,7 @@ def test_aloft_warning_with_disagreement():
 
 
 def test_rules_come_from_the_site():
-    west_site = dataclasses.replace(LOOKOUT, good_directions=frozenset({"west"}), max_mph=30)
+    west_site = dataclasses.replace(LOOKOUT, good_directions=(Arc(260, 300),), max_mph=30)
     assert judge_day(date(2026, 12, 25), [BAD], west_site).verdict == "flyable"
     assert judge_day(date(2026, 12, 25), [GOOD], west_site).verdict == "not flyable"
 
@@ -377,9 +386,9 @@ def test_history_range():
     )
     # The saved data covers today through Friday (HRRR for two days), then nothing.
     assert [day.verdict for day in history.days] == [
-        "not flyable", "not flyable", "flyable", "no data", "no data"
+        "not flyable", "not flyable", "maybe", "no data", "no data"
     ]
-    assert history.summary == "2026-12-18 to 2026-12-22: 1 flyable, 2 not flyable, 2 no data."
+    assert history.summary == "2026-12-18 to 2026-12-22: 1 maybe, 2 not flyable, 2 no data."
     assert history.days[2].winds["HRRR"] == "has no data for that day"
 
 
@@ -408,14 +417,14 @@ def test_reasons_name_the_model_height_and_limit():
     assert outlook.verdict == "maybe"
     assert outlook.reasons == [
         "M surface wind is west (270 degrees), which is not flyable",
-        "M 6800 ft wind is 28 mph, over the 20 mph limit",
+        "M 6800 ft wind is 28 mph, over the 15 mph limit",
         "M 6800 ft wind is west (290 degrees), which is not flyable",
     ]
 
 
 def test_reasons_for_maybe_and_flyable_days():
-    maybe = judge_day(date(2026, 12, 25), [model_wind((180, 4), surface=(90, 3))], LOOKOUT)
-    assert maybe.reasons == ["M 6800 ft wind is south (180 degrees), which is only a maybe"]
+    maybe = judge_day(date(2026, 12, 25), [model_wind((135, 4), surface=(90, 3))], LOOKOUT)
+    assert maybe.reasons == ["M 6800 ft wind is southeast (135 degrees), which is only a maybe"]
     assert judge_day(date(2026, 12, 25), [GOOD, NO_DATA], LOOKOUT).reasons == []
 
 
@@ -426,5 +435,40 @@ def test_every_answer_carries_reasons():
     history = asyncio.run(forecaster.history(LOOKOUT, "2026-12-19", "2026-12-20", now=MORNING))
     for day in (report, *outlook.days, *history.days):
         assert bool(day.reasons) == (day.verdict != "flyable")
-    assert "HRRR 6800 ft wind is 28 mph, over the 20 mph limit" in report.reasons
+    assert "HRRR 6800 ft wind is 28 mph, over the 15 mph limit" in report.reasons
     assert "limit" not in outlook.summary
+
+
+def test_arcs_are_inclusive_and_cross_north():
+    north = (Arc(338, 22),)
+    assert [in_arcs(d, north) for d in (337, 338, 360, 0, 22, 23)] == [
+        False, True, True, True, True, False
+    ]
+    assert in_arcs(360, (Arc(0, 360),)) and in_arcs(180, (Arc(0, 360),))
+    assert not in_arcs(90, ())
+
+
+@pytest.mark.parametrize(
+    ("key", "degrees", "verdict"),
+    [
+        ("lookout-golden", 180, "not flyable"),
+        ("boulder", 135, "flyable"), ("boulder", 20, "maybe"), ("boulder", 270, "not flyable"),
+        ("mt-herman", 60, "flyable"), ("mt-herman", 100, "maybe"),
+        ("mt-herman", 180, "not flyable"),
+        ("kenosha-pass", 180, "flyable"), ("kenosha-pass", 225, "maybe"),
+        ("kenosha-pass", 0, "not flyable"),
+        ("loveland-pass", 270, "flyable"), ("loveland-pass", 200, "maybe"),
+        ("loveland-pass", 90, "not flyable"),
+    ],
+)
+def test_each_site_judges_direction(key, degrees, verdict):
+    winds = [model_wind((degrees, 5), surface=(degrees, 5))]
+    assert judge_day(date(2026, 12, 25), winds, find_site(key)).verdict == verdict
+
+
+@pytest.mark.parametrize("site", SITES.values(), ids=SITES)
+def test_site_settings_make_sense(site):
+    assert site.altitude_ft < site.aloft_altitudes_ft[0]
+    assert list(site.aloft_altitudes_ft) == sorted(site.aloft_altitudes_ft)
+    assert site.good_directions and site.notes
+    assert site.info_url.startswith("https://")
