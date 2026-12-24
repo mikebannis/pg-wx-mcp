@@ -26,7 +26,7 @@ Past dates use Open-Meteo's archive of the same models, back to March 23, 2021 f
 
 ## How days are judged
 
-Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmhpa.org/flying-sites) using the paraglider speeds. For Lookout, NE and E wind is flyable, N and SE is maybe, and S, SW, W, NW or anything over 15 mph sustained is not. The worse of the surface and launch-altitude winds counts. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged.
+Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmhpa.org/flying-sites) using the paraglider speeds. Each launch at a site has its own wind directions, and a day is as good as its best launch. At Lookout, for example, 50 degrees is flyable from North launch but only a maybe from South. Anything over the site's sustained limit, 15 mph at Lookout, rules out every launch. The worse of the surface and launch-altitude winds counts. A launch the club reserves for pilots very experienced there is never better than a maybe. The reply names the launches when only some of them suit the day. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged.
 
 Strong wind aloft adds a warning with the lowest altitude where it happens. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for Kenosha and Loveland, wind from any direction up to 18,000'. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
 
@@ -36,7 +36,7 @@ The JSON and MCP replies give `reasons` for every day that isn't flyable, such a
 
 ## Add a site
 
-In `forecast.py`, define a `Site` like `LOOKOUT` and add it to `SITES`. Directions are ranges in degrees, clockwise, so `Arc(338, 22)` crosses north. HRRR and RRFS only cover the continental US and nearby areas.
+In `forecast.py`, define a `Site` like `LOOKOUT` and add it to `SITES`. Give it one `Launch` for each place to take off from. Directions are ranges in degrees, clockwise, so `Arc(338, 22)` crosses north. HRRR and RRFS only cover the continental US and nearby areas.
 
 Run the tests with `uv run pytest`.
 

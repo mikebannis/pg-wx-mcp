@@ -113,7 +113,8 @@ def test_list_sites_covers_every_site(client):
     )
     assert lookout["info_url"].endswith("golden---lookout-mountain")
     assert lookout["limits"]["max_sustained_mph"] == 15
-    assert lookout["limits"]["good_directions"] == [{"start_deg": 23, "end_deg": 112}]
+    north = lookout["limits"]["launches"][0]
+    assert (north["name"], north["good_directions"]) == ("North", [{"start_deg": 45, "end_deg": 90}])
 
 
 def test_server_reports_its_version(client):

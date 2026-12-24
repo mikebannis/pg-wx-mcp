@@ -19,6 +19,7 @@ import asyncio
 import math
 import time
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import NamedTuple
@@ -38,6 +39,8 @@ SPOKEN_NAMES = {"HRRR": "H-triple-R"}
 SURFACE_HEIGHTS_M = (10, 80)
 GUSTY_SPREAD_MPH = 7
 STRONG_MPH = 15
+# Best to worst.
+VERDICTS = ("flyable", "maybe", "not flyable")
 FORECAST_DAYS = 5
 CACHE_SECONDS = 600
 # HRRR winds above the surface start here in the archive. RRFS only starts in September 2026.
@@ -91,10 +94,30 @@ def in_arcs(degrees: float, arcs: tuple[Arc, ...]) -> bool:
 
 
 @dataclass(frozen=True)
+class Launch:
+    """One place to take off from at a site.
+
+    Directions are where the wind blows from. One that is neither good nor maybe rules it out.
+
+    :param name: Name without the word "launch", such as "North".
+    :param good_directions: Wind directions that suit it.
+    :param maybe_directions: Wind directions that might work. Good wins where they overlap.
+    :param experts_only: Whether the club reserves it for pilots very experienced there. It then
+        never counts as better than a maybe.
+    """
+
+    name: str
+    good_directions: tuple[Arc, ...]
+    maybe_directions: tuple[Arc, ...] = ()
+    experts_only: bool = False
+
+
+@dataclass(frozen=True)
 class Site:
     """A launch, when to look at it, and what makes it flyable.
 
-    Directions are where the wind blows from. One that is neither good nor maybe rules a day out.
+    A day is as good as its best launch. All launches share one forecast, because they sit closer
+    together than the models' 3 km grid can tell apart.
 
     :param key: Short name used in addresses and tool calls.
     :param name: Human-readable launch name.
@@ -103,8 +126,7 @@ class Site:
     :param timezone: IANA timezone of the launch.
     :param altitude_ft: Altitude above sea level to report wind at, near launch height.
     :param hour: Local hour (0-23) to report wind for.
-    :param good_directions: Wind directions that suit launch.
-    :param maybe_directions: Wind directions that might work. Good wins where they overlap.
+    :param launches: Places to take off from, most used first.
     :param max_mph: Sustained wind above this rules a day out. Gusts are reported, never judged.
     :param aloft_altitudes_ft: Altitudes above launch to report, lowest first.
     :param aloft_warning_directions: Directions aloft that deserve a warning.
@@ -120,8 +142,7 @@ class Site:
     timezone: str
     altitude_ft: int
     hour: int
-    good_directions: tuple[Arc, ...]
-    maybe_directions: tuple[Arc, ...]
+    launches: tuple[Launch, ...]
     max_mph: int
     aloft_altitudes_ft: tuple[int, ...]
     aloft_warning_directions: tuple[Arc, ...]
@@ -130,8 +151,8 @@ class Site:
     notes: str
 
 
-# Limits follow each site's page at rmhpa.org, using the paraglider speeds. Where a page names
-# compass points instead of degrees, each point covers its 45 degree sector.
+# Limits follow each site's page at rmhpa.org, using the paraglider speeds. "Ideal" there is good
+# here, and "okay" is maybe. Where a page names compass points, each covers its 45 degree sector.
 ANY_DIRECTION = (Arc(0, 360),)
 # Along the Front Range, west wind comes over the mountains behind launch and can rotor.
 FRONT_RANGE_LEE = (Arc(203, 337),)
@@ -144,9 +165,11 @@ LOOKOUT = Site(
     timezone="America/Denver",
     altitude_ft=6800,
     hour=12,
-    good_directions=(Arc(23, 112),),
-    # North can be turbulent just after takeoff. Southeast is poor, and dangerous when strong.
-    maybe_directions=(Arc(338, 22), Arc(113, 157)),
+    launches=(
+        Launch("North", (Arc(45, 90),), (Arc(360, 135),)),
+        Launch("South", (Arc(55, 100),), (Arc(45, 145),)),
+        Launch("Mid", (Arc(55, 100),), (Arc(45, 100),), experts_only=True),
+    ),
     max_mph=15,
     aloft_altitudes_ft=(7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000),
     aloft_warning_directions=FRONT_RANGE_LEE,
@@ -164,9 +187,13 @@ BOULDER = Site(
     timezone="America/Denver",
     altitude_ft=6300,
     hour=12,
-    good_directions=(Arc(34, 157),),
-    # A tree on Upper launch can cause rotor in north-northeast wind.
-    maybe_directions=(Arc(11, 33),),
+    launches=(
+        # A tree here can cause rotor in north-northeast wind.
+        Launch("Upper", (Arc(34, 157),), (Arc(11, 33),)),
+        Launch("Three-Quarter", (Arc(23, 157),)),
+        Launch("Halfway Bench", (Arc(23, 157),)),
+        Launch("South", (Arc(23, 112),)),
+    ),
     max_mph=15,
     aloft_altitudes_ft=(7000, 8000, 9000, 10000, 11000, 12000, 13000, 14000),
     aloft_warning_directions=FRONT_RANGE_LEE,
@@ -184,10 +211,12 @@ MT_HERMAN = Site(
     timezone="America/Denver",
     altitude_ft=9000,
     hour=12,
-    # The club page gives two ranges for the north launch. Both call 40-75 ideal, so the rest of
-    # the wider one, which reaches into the experts-only south launch's range, is a maybe.
-    good_directions=(Arc(40, 75),),
-    maybe_directions=(Arc(20, 160),),
+    launches=(
+        # The club page gives two ranges for this launch. Both call 40-75 ideal, so the rest of the
+        # wider one is a maybe.
+        Launch("North", (Arc(40, 75),), (Arc(20, 160),)),
+        Launch("South", (Arc(130, 150),), (Arc(120, 160),), experts_only=True),
+    ),
     max_mph=10,
     aloft_altitudes_ft=(10000, 11000, 12000, 13000, 14000),
     aloft_warning_directions=FRONT_RANGE_LEE,
@@ -205,9 +234,8 @@ KENOSHA = Site(
     timezone="America/Denver",
     altitude_ft=10400,
     hour=12,
-    good_directions=(Arc(147, 213),),
     # The club likes southwest wind aloft but lists only south-southeast to south-southwest slopes.
-    maybe_directions=(Arc(214, 247),),
+    launches=(Launch("Main", (Arc(147, 213),), (Arc(214, 247),)),),
     max_mph=10,
     aloft_altitudes_ft=(11000, 12000, 13000, 14000, 15000, 16000, 17000, 18000),
     aloft_warning_directions=ANY_DIRECTION,
@@ -226,8 +254,7 @@ LOVELAND = Site(
     timezone="America/Denver",
     altitude_ft=12850,
     hour=12,
-    good_directions=(Arc(220, 320),),
-    maybe_directions=(Arc(190, 340),),
+    launches=(Launch("Main", (Arc(220, 320),), (Arc(190, 340),)),),
     max_mph=10,
     aloft_altitudes_ft=(13000, 14000, 15000, 16000, 17000, 18000),
     aloft_warning_directions=ANY_DIRECTION,
@@ -320,6 +347,22 @@ class ModelWind:
 
 
 @dataclass(frozen=True)
+class LaunchOutlook:
+    """How one launch looks on one day.
+
+    :param name: Launch name.
+    :param verdict: "flyable", "maybe" or "not flyable".
+    :param models_disagree: Whether one model rules it out and another doesn't.
+    :param reasons: Which model, height and limit kept it from being flyable.
+    """
+
+    name: str
+    verdict: str
+    models_disagree: bool
+    reasons: list[str]
+
+
+@dataclass(frozen=True)
 class WindReport:
     """The full answer for one site and day.
 
@@ -330,6 +373,7 @@ class WindReport:
     :param winds: One entry per model.
     :param verdict: "flyable", "maybe" or "not flyable", or None if no model has data.
     :param reasons: Which model, height and limit kept the day from being flyable.
+    :param launches: One entry per launch, or empty if no model has data.
     """
 
     summary: str
@@ -339,10 +383,11 @@ class WindReport:
     winds: list[ModelWind] = field(default_factory=list)
     verdict: str | None = None
     reasons: list[str] = field(default_factory=list)
+    launches: list[LaunchOutlook] = field(default_factory=list)
 
 
 class Problem(NamedTuple):
-    """One of a site's limits that a wind misses.
+    """One of a launch's limits that a wind misses.
 
     :param verdict: What it makes the day: "maybe" or "not flyable".
     :param reason: Phrase that follows "the wind", such as "is 24 mph, over the 20 mph limit".
@@ -357,12 +402,14 @@ class DayOutlook:
     """Whether one day looks flyable.
 
     :param date: Local date, YYYY-MM-DD.
-    :param verdict: "flyable", "maybe" or "not flyable", judged on direction and sustained speed.
-    :param models_disagree: Whether one model rules the day out and another doesn't.
+    :param verdict: The best launch's verdict: "flyable", "maybe" or "not flyable".
+    :param models_disagree: Whether one model rules out every launch with that verdict and another
+        doesn't.
     :param winds: One entry per model.
     :param aloft_warning: Lowest wind above launch that meets the site's warning rule in any model,
         or None. It doesn't change the verdict.
     :param reasons: Which model, height and limit kept the day from being flyable.
+    :param launches: One entry per launch.
     """
 
     date: str
@@ -371,6 +418,7 @@ class DayOutlook:
     winds: list[ModelWind]
     aloft_warning: Wind | None = None
     reasons: list[str] = field(default_factory=list)
+    launches: list[LaunchOutlook] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -396,6 +444,7 @@ class PastDay:
     :param winds: Short phrase per model name.
     :param aloft_warning: Lowest wind above launch that meets the site's warning rule, if any.
     :param reasons: Which model, height and limit kept the day from being flyable.
+    :param best_launches: Launches behind a flyable or maybe verdict.
     """
 
     date: str
@@ -403,6 +452,7 @@ class PastDay:
     winds: dict[str, str]
     aloft_warning: str | None = None
     reasons: list[str] = field(default_factory=list)
+    best_launches: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -680,11 +730,12 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
     return " ".join(parts)
 
 
-def find_problems(wind: Wind, site: Site) -> list[Problem]:
-    """List each of the site's limits that a wind misses.
+def find_problems(wind: Wind, site: Site, launch: Launch) -> list[Problem]:
+    """List each limit that a wind misses.
 
     :param wind: Wind to check.
-    :param site: Launch whose rules apply.
+    :param site: Site whose speed limit applies.
+    :param launch: Launch whose directions apply.
     :return: One entry per missed limit; empty if the wind is flyable.
     """
     problems = []
@@ -692,57 +743,68 @@ def find_problems(wind: Wind, site: Site) -> list[Problem]:
         reason = f"is {wind.speed_mph} mph, over the {site.max_mph} mph limit"
         problems.append(Problem("not flyable", reason))
     # A calm wind has no meaningful direction, so it can't rule a day out.
-    if wind.speed_mph > 0 and not in_arcs(wind.direction_deg, site.good_directions):
+    if wind.speed_mph > 0 and not in_arcs(wind.direction_deg, launch.good_directions):
         direction = compass_name(wind.direction_deg, points=8)
         described = f"is {direction} ({wind.direction_deg} degrees)"
-        if in_arcs(wind.direction_deg, site.maybe_directions):
+        if in_arcs(wind.direction_deg, launch.maybe_directions):
             problems.append(Problem("maybe", f"{described}, which is only a maybe"))
         else:
             problems.append(Problem("not flyable", f"{described}, which is not flyable"))
     return problems
 
 
-def judge_wind(wind: Wind, site: Site) -> str:
+def judge_wind(wind: Wind, site: Site, launch: Launch) -> str:
     """Rate one wind by direction and sustained speed.
 
     :param wind: Wind to rate.
-    :param site: Launch whose rules apply.
+    :param site: Site whose speed limit applies.
+    :param launch: Launch whose directions apply.
     :return: "flyable", "maybe" or "not flyable".
     """
-    verdicts = {problem.verdict for problem in find_problems(wind, site)}
-    return next((v for v in ("not flyable", "maybe") if v in verdicts), "flyable")
+    return worst(problem.verdict for problem in find_problems(wind, site, launch))
 
 
-def explain_verdict(winds: list[ModelWind], site: Site) -> list[str]:
-    """Say which model, height and limit kept a day from being flyable.
+def worst(verdicts: Iterable[str]) -> str:
+    """Pick the least flyable verdict.
 
-    :param winds: One entry per model.
-    :param site: Launch whose rules apply.
-    :return: Reasons such as "HRRR surface wind is 24 mph, over the 20 mph limit"; empty if every
-        model says flyable.
+    :param verdicts: Verdicts to compare.
+    :return: The worst one, or "flyable" if there are none.
     """
-    return [
-        f"{model.model} {height} wind {problem.reason}"
-        for model in winds
-        if model.launch
-        for height, wind in (("surface", model.surface), (f"{site.altitude_ft} ft", model.launch))
-        if wind
-        for problem in find_problems(wind, site)
-    ]
+    return max(verdicts, key=VERDICTS.index, default="flyable")
 
 
-def judge_model(wind: ModelWind, site: Site) -> str:
-    """Rate one model's forecast.
+def judge_launch(winds: list[ModelWind], site: Site, launch: Launch) -> LaunchOutlook:
+    """Combine the models into one verdict for a launch.
 
-    :param wind: A model that has a forecast.
-    :param site: Launch whose rules apply.
-    :return: "flyable", "maybe" or "not flyable".
+    :param winds: One entry per model, at least one with a forecast.
+    :param site: Site whose speed limit applies.
+    :param launch: Launch to judge.
+    :return: The launch's outlook.
     """
-    # Take the worse of surface and launch altitude. A good surface wind under an opposing wind
-    # higher up can put launch in the lee, and the launch-altitude wind is the nearer of the two
-    # to where people actually fly.
-    verdicts = {judge_wind(w, site) for w in (wind.surface, wind.launch) if w}
-    return next(v for v in ("not flyable", "maybe", "flyable") if v in verdicts)
+    verdicts = set()
+    reasons = []
+    for model in winds:
+        if model.launch is None:
+            continue
+        # Take the worse of surface and launch altitude. A good surface wind under an opposing wind
+        # higher up can put launch in the lee, and the launch-altitude wind is the nearer of the
+        # two to where people actually fly.
+        heights = (("surface", model.surface), (f"{site.altitude_ft} ft", model.launch))
+        problems = [
+            (height, problem)
+            for height, wind in heights
+            if wind
+            for problem in find_problems(wind, site, launch)
+        ]
+        verdicts.add(worst(problem.verdict for _, problem in problems))
+        reasons += [f"{model.model} {height} wind {p.reason}" for height, p in problems]
+
+    disagree = "not flyable" in verdicts and len(verdicts) > 1
+    verdict = verdicts.pop() if len(verdicts) == 1 else "maybe"
+    if launch.experts_only and verdict != "not flyable":
+        verdict = "maybe"
+        reasons.append(f"{launch.name} launch is only for pilots very experienced at this site")
+    return LaunchOutlook(launch.name, verdict, disagree, reasons)
 
 
 def find_aloft_warning(winds: list[ModelWind], site: Site) -> Wind | None:
@@ -763,19 +825,58 @@ def find_aloft_warning(winds: list[ModelWind], site: Site) -> Wind | None:
 
 
 def judge_day(day: date, winds: list[ModelWind], site: Site) -> DayOutlook:
-    """Combine the models into one verdict.
+    """Judge every launch and take the best.
 
     :param day: Local day.
     :param winds: One entry per model, at least one with a forecast.
-    :param site: Launch whose rules apply.
+    :param site: Site whose rules apply.
     :return: The day's outlook.
     """
-    verdicts = {judge_model(wind, site) for wind in winds if wind.launch}
-    disagree = "not flyable" in verdicts and len(verdicts) > 1
-    verdict = verdicts.pop() if len(verdicts) == 1 else "maybe"
+    launches = [judge_launch(winds, site, launch) for launch in site.launches]
+    verdict = min((launch.verdict for launch in launches), key=VERDICTS.index)
+    disagree = all(launch.models_disagree for launch in launches if launch.verdict == verdict)
+
+    reasons = []
+    if verdict != "flyable":
+        for launch in launches:
+            for reason in launch.reasons:
+                # Most reasons apply to every launch. Name the launch only for those that don't.
+                shared = all(reason in other.reasons for other in launches)
+                text = reason if shared or reason.startswith(launch.name) else (
+                    f"{launch.name} launch: {reason}"
+                )
+                if text not in reasons:
+                    reasons.append(text)
     warning = find_aloft_warning(winds, site)
-    reasons = explain_verdict(winds, site)
-    return DayOutlook(day.isoformat(), verdict, disagree, winds, warning, reasons)
+    return DayOutlook(day.isoformat(), verdict, disagree, winds, warning, reasons, launches)
+
+
+def best_launches(day: DayOutlook) -> list[str]:
+    """Name the launches behind a day's verdict.
+
+    :param day: The day's outlook.
+    :return: Launch names, or an empty list if none are usable.
+    """
+    if day.verdict == "not flyable":
+        return []
+    return [launch.name for launch in day.launches if launch.verdict == day.verdict]
+
+
+def describe_launches(day: DayOutlook, site: Site) -> str:
+    """Say which launches suit a day, when that narrows it down.
+
+    :param day: The day's outlook.
+    :param site: Site whose launches are named.
+    :return: Phrase such as ", from North or South launch", or an empty string.
+    """
+    best = best_launches(day)
+    # Leave experts-only launches out unless nothing else works, and then say what they are.
+    names = [x.name for x in site.launches if x.name in best and not x.experts_only]
+    if not names:
+        return f", from {join_words(best, 'or')} launch, which is for experts only"
+    if len(names) == sum(not x.experts_only for x in site.launches):
+        return ""
+    return f", from {join_words(names, 'or')} launch"
 
 
 def describe_flying_wind(wind: ModelWind, site: Site) -> str:
@@ -791,19 +892,25 @@ def describe_flying_wind(wind: ModelWind, site: Site) -> str:
     if wind.surface_gust_mph is not None and wind.surface_gust_mph > wind.surface.speed_mph:
         phrase += f" gusting {wind.surface_gust_mph}"
     # Mention the higher wind only when the surface numbers would mislead without it.
-    differs = judge_wind(wind.launch, site) != judge_wind(wind.surface, site)
-    if differs or wind.launch.speed_mph > STRONG_MPH:
+    differs = any(
+        judge_wind(wind.launch, site, launch) != judge_wind(wind.surface, site, launch)
+        for launch in site.launches
+    )
+    # Two winds can round to the same words, and repeating them would only confuse.
+    sounds_same = describe_wind(wind.launch) == describe_wind(wind.surface)
+    if (differs and not sounds_same) or wind.launch.speed_mph > STRONG_MPH:
         phrase += f", with {describe_wind(wind.launch)} at {wind.launch.altitude_ft}"
     return phrase
 
 
-def join_words(words: list[str]) -> str:
+def join_words(words: list[str], conjunction: str = "and") -> str:
     """Join words as in speech.
 
     :param words: At least one word.
+    :param conjunction: Word before the last one.
     :return: Text such as "Friday, Saturday and Sunday".
     """
-    return " and ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
+    return f" {conjunction} ".join(filter(None, [", ".join(words[:-1]), words[-1]]))
 
 
 def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
@@ -840,17 +947,17 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
     for day in days:
         if day.verdict == "not flyable":
             continue
-        warning = ""
+        ending = describe_launches(day, site)
         if day.aloft_warning:
             altitude = f"{day.aloft_warning.altitude_ft // 1000}k"
-            warning = f", but wind at {altitude} is {describe_wind(day.aloft_warning)}"
+            ending += f", but wind at {altitude} is {describe_wind(day.aloft_warning)}"
         usable = [wind for wind in day.winds if wind.launch]
         if day.models_disagree:
             views = [
                 f"{SPOKEN_NAMES.get(w.model, w.model)} {describe_flying_wind(w, site)}"
                 for w in usable
             ]
-            parts.append(sentence(f"{name(day)}, models disagree: {'; '.join(views)}{warning}"))
+            parts.append(sentence(f"{name(day)}, models disagree: {'; '.join(views)}{ending}"))
         else:
             # Quote the windiest model, so a mild forecast never hides a strong one.
             windiest = max(
@@ -861,7 +968,8 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
                     w.surface_gust_mph or 0,
                 ),
             )
-            parts.append(sentence(f"{name(day)} is {describe_flying_wind(windiest, site)}{warning}"))
+            wind = describe_flying_wind(windiest, site)
+            parts.append(sentence(f"{name(day)} is {wind}{ending}"))
     return " ".join(parts)
 
 
@@ -1053,6 +1161,7 @@ class Forecaster:
             fetched = snapshot.fetched
         winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
         has_data = any(wind.launch for wind in winds)
+        outlook = judge_day(day, winds, site) if has_data else None
         return WindReport(
             summary=summarize(site, day, now, winds),
             site=site.name,
@@ -1061,8 +1170,9 @@ class Forecaster:
             ).isoformat(),
             altitude_ft=site.altitude_ft,
             winds=winds,
-            verdict=judge_day(day, winds, site).verdict if has_data else None,
-            reasons=explain_verdict(winds, site),
+            verdict=outlook.verdict if outlook else None,
+            reasons=outlook.reasons if outlook else [],
+            launches=outlook.launches if outlook else [],
         )
 
     async def outlook(self, site: Site, now: datetime | None = None) -> Outlook:
@@ -1122,7 +1232,12 @@ class Forecaster:
             outlook = judge_day(day, winds, site)
             aloft = outlook.aloft_warning
             warning = f"{describe_wind(aloft)} at {aloft.altitude_ft}" if aloft else None
-            days.append(PastDay(outlook.date, outlook.verdict, phrases, warning, outlook.reasons))
+            days.append(
+                PastDay(
+                    outlook.date, outlook.verdict, phrases, warning, outlook.reasons,
+                    best_launches(outlook),
+                )
+            )
 
         counts = Counter(day.verdict for day in days)
         verdicts = ("flyable", "maybe", "not flyable", "no data")

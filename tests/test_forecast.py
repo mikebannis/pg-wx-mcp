@@ -12,8 +12,8 @@ import httpx
 import pytest
 
 from forecast import (
-    LOOKOUT, MODELS, SITES, Arc, Forecaster, ForecastError, Level, ModelData, ModelWind, Wind, build_profile,
-    choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, find_site, in_arcs, interpolate,
+    LOOKOUT, MODELS, SITES, Arc, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelWind, Wind, best_launches,
+    build_profile, choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, find_site, in_arcs, interpolate,
     judge_day, summarize_outlook,
 )
 
@@ -234,7 +234,8 @@ def test_gusty_compares_gust_with_surface_wind():
     assert describe_overall([steady, gusty]) == "strong north, gusty"
 
 
-GOOD = model_wind((60, 8), surface=(45, 5), gust=12)
+# Suits both of Lookout's everyday launches.
+GOOD = model_wind((60, 8), surface=(60, 5), gust=12)
 MAYBE = model_wind((360, 4), surface=(360, 3), gust=6)
 BAD = model_wind((290, 28), surface=(270, 10), gust=30)
 NO_DATA = ModelWind("X", problem="has no forecast for that time yet")
@@ -283,11 +284,11 @@ def test_outlook_wording():
     )
     assert outlook_text([GOOD], [MAYBE]) == (
         "Tomorrow is flyable. Friday is a maybe."
-        " Tomorrow is northeast 5 gusting 12. Friday is north 3 gusting 6."
+        " Tomorrow is northeast 5 gusting 12. Friday is north 3 gusting 6, from North launch."
     )
     assert outlook_text([BAD], [MAYBE]) == (
         "None of the next 2 days are clearly flyable. Friday is a maybe."
-        " Friday is north 3 gusting 6."
+        " Friday is north 3 gusting 6, from North launch."
     )
 
 
@@ -298,7 +299,7 @@ def test_outlook_reports_model_disagreement():
 
 
 def test_outlook_mentions_strong_wind_at_launch_altitude():
-    windy = model_wind((60, 18), surface=(45, 5), gust=12)
+    windy = model_wind((60, 18), surface=(60, 5), gust=12)
     assert "northeast 5 gusting 12, with northeast 18 at 6800." in (
         outlook_text([windy], site=dataclasses.replace(LOOKOUT, max_mph=20))
     )
@@ -347,7 +348,7 @@ def test_aloft_warning_with_disagreement():
 
 
 def test_rules_come_from_the_site():
-    west_site = dataclasses.replace(LOOKOUT, good_directions=(Arc(260, 300),), max_mph=30)
+    west_site = dataclasses.replace(LOOKOUT, launches=(Launch("Main", (Arc(260, 300),)),), max_mph=30)
     assert judge_day(date(2026, 12, 25), [BAD], west_site).verdict == "flyable"
     assert judge_day(date(2026, 12, 25), [GOOD], west_site).verdict == "not flyable"
 
@@ -419,12 +420,17 @@ def test_reasons_name_the_model_height_and_limit():
         "M surface wind is west (270 degrees), which is not flyable",
         "M 6800 ft wind is 28 mph, over the 15 mph limit",
         "M 6800 ft wind is west (290 degrees), which is not flyable",
+        "Mid launch is only for pilots very experienced at this site",
     ]
 
 
 def test_reasons_for_maybe_and_flyable_days():
     maybe = judge_day(date(2026, 12, 25), [model_wind((135, 4), surface=(90, 3))], LOOKOUT)
-    assert maybe.reasons == ["M 6800 ft wind is southeast (135 degrees), which is only a maybe"]
+    assert maybe.reasons == [
+        "North launch: M 6800 ft wind is southeast (135 degrees), which is only a maybe",
+        "South launch: M 6800 ft wind is southeast (135 degrees), which is only a maybe",
+        "Mid launch: M 6800 ft wind is southeast (135 degrees), which is not flyable",
+    ]
     assert judge_day(date(2026, 12, 25), [GOOD, NO_DATA], LOOKOUT).reasons == []
 
 
@@ -470,5 +476,84 @@ def test_each_site_judges_direction(key, degrees, verdict):
 def test_site_settings_make_sense(site):
     assert site.altitude_ft < site.aloft_altitudes_ft[0]
     assert list(site.aloft_altitudes_ft) == sorted(site.aloft_altitudes_ft)
-    assert site.good_directions and site.notes
+    assert site.notes
+    assert all(launch.good_directions for launch in site.launches)
+    assert len({launch.name for launch in site.launches}) == len(site.launches)
     assert site.info_url.startswith("https://")
+
+
+def judge(key, degrees, speed=5) -> DayOutlook:
+    """Judge a day with one wind everywhere.
+
+    :param key: Site key.
+    :param degrees: Wind direction.
+    :param speed: Wind speed in mph.
+    :return: The day's outlook.
+    """
+    winds = [model_wind((degrees, speed), surface=(degrees, speed))]
+    return judge_day(date(2026, 12, 25), winds, find_site(key))
+
+
+@pytest.mark.parametrize(
+    ("key", "degrees", "verdict", "names"),
+    [
+        ("lookout-golden", 75, "flyable", ["North", "South"]),
+        ("lookout-golden", 50, "flyable", ["North"]),
+        ("lookout-golden", 95, "flyable", ["South"]),
+        ("lookout-golden", 10, "maybe", ["North"]),
+        ("lookout-golden", 140, "maybe", ["South"]),
+        ("lookout-golden", 270, "not flyable", []),
+        ("boulder", 25, "flyable", ["Three-Quarter", "Halfway Bench", "South"]),
+        ("mt-herman", 60, "flyable", ["North"]),
+        ("mt-herman", 140, "maybe", ["North", "South"]),
+    ],
+)
+def test_day_takes_its_best_launch(key, degrees, verdict, names):
+    outlook = judge(key, degrees)
+    assert (outlook.verdict, best_launches(outlook)) == (verdict, names)
+
+
+def test_models_must_agree_on_the_same_launch():
+    # One model suits only North and the other only South, so neither launch is a sure thing.
+    winds = [model_wind((20, 5), surface=(20, 5)), model_wind((140, 5), surface=(140, 5))]
+    outlook = judge_day(date(2026, 12, 25), winds, LOOKOUT)
+    assert (outlook.verdict, outlook.models_disagree) == ("maybe", True)
+
+
+def test_launch_is_spoken_only_when_it_narrows_things_down():
+    def text(degrees):
+        return outlook_text([model_wind((degrees, 5), surface=(degrees, 5))])
+
+    assert text(75) == "Tomorrow is flyable. Tomorrow is east 5."
+    assert text(50) == "Tomorrow is flyable. Tomorrow is northeast 5, from North launch."
+    assert "from Three-Quarter, Halfway Bench or South launch" in outlook_text(
+        [model_wind((25, 5), surface=(25, 5))], site=find_site("boulder")
+    )
+
+
+def test_reasons_name_a_launch_only_when_they_differ():
+    assert judge("lookout-golden", 270).reasons == [
+        "M surface wind is west (270 degrees), which is not flyable",
+        "M 6800 ft wind is west (270 degrees), which is not flyable",
+    ]
+    southeast = judge("lookout-golden", 140).reasons
+    assert "North launch: M surface wind is southeast (140 degrees), which is not flyable" in southeast
+    assert "South launch: M surface wind is southeast (140 degrees), which is only a maybe" in southeast
+
+
+def test_experts_only_launch_is_never_suggested_without_saying_so():
+    south_only = dataclasses.replace(
+        find_site("mt-herman"), launches=find_site("mt-herman").launches[1:]
+    )
+    text = outlook_text([model_wind((140, 5), surface=(140, 5))], site=south_only)
+    assert "is not clearly flyable" in text
+    assert text.endswith("from South launch, which is for experts only.")
+    # At a site with another choice, only that one is spoken.
+    assert "South" not in outlook_text(
+        [model_wind((140, 5), surface=(140, 5))], site=find_site("mt-herman")
+    )
+
+
+def test_matching_winds_are_spoken_once():
+    wind = model_wind((106, 4), surface=(95, 4))
+    assert "at 6800" not in outlook_text([wind])
