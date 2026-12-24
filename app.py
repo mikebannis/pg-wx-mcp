@@ -58,6 +58,8 @@ Answering:
 - Verdicts cover only wind direction and sustained speed at one hour of the day. They don't cover
   gusts, thermals, storms or clouds, so mention strong gusts and any aloft_warning.
 - Name the launch when only some suit the day, and say when one is for experts only.
+- Say how old the forecast is and when a newer run is expected, from `freshness`. If any model is
+  marked stale, lead with that: the weather service is down and the numbers are an old copy.
 - Say when the models disagree. Past days are what the models said, not measurements.
 - Pass on a site's notes when they matter. This helps with planning and doesn't replace checking
   conditions at launch, so never tell someone it is safe to fly.
@@ -171,7 +173,8 @@ async def get_launch_wind(site: str, date: str | None = None) -> WindReport:
     :param site: Site key from list_sites, such as "lookout-golden".
     :param date: YYYY-MM-DD, "yesterday", "today" or "tomorrow". Omit for today, or tomorrow after
         sunset. Past dates show what the models said, not what was measured.
-    :return: Wind from each model, plus a plain-language summary.
+    :return: Wind from each model, plus a plain-language summary. Tell the user the `freshness`: how
+        old the numbers are and when newer ones are expected.
     """
     try:
         return await forecaster.report(find_site(site), date)
@@ -191,7 +194,8 @@ async def get_flyable_days(site: str) -> Outlook:
     warns about, if any; it doesn't change the verdict.
 
     :param site: Site key from list_sites, such as "lookout-golden".
-    :return: A verdict and the winds for each day, plus a plain-language summary.
+    :return: A verdict and the winds for each day, plus a plain-language summary. Tell the user the
+        `freshness`: how old the numbers are and when newer ones are expected.
     """
     try:
         return await forecaster.outlook(find_site(site))

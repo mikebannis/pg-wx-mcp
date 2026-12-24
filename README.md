@@ -22,6 +22,10 @@ curl 'http://localhost:8787/pg-wx-mcp/flyable?site=lookout-golden'
 
 HRRR reaches about two days out and RRFS about three.
 
+Forecasts are saved for 30 minutes and shared by everyone. If Open-Meteo is down, the last copy is used for up to 3 hours, and the reply starts by saying how old it is. JSON and MCP replies also have `freshness`, which says when each model's run started and when a newer one is expected. HRRR runs every hour, but only every sixth run reaches past 18 hours, so tomorrow's numbers are often from an older run than today's.
+
+Weather data by [Open-Meteo.com](https://open-meteo.com/), used under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). Its free service is for non-commercial use.
+
 Past dates use Open-Meteo's archive of the same models, back to March 23, 2021 for HRRR and September 26, 2026 for RRFS. They show what the models said shortly beforehand, not what was measured. Over MCP, `get_past_days` judges a range of up to 92 days at once. The archive can be slow and refuses simultaneous requests, so the app sends one at a time and pauses for a minute after a timeout or refusal.
 
 Over MCP, the server also sends assistants guidance on which tool to use and how to treat the results. It is `INSTRUCTIONS` in `app.py`.
