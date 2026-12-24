@@ -37,11 +37,36 @@ REQUESTS_PER_MINUTE = 60
 VERSION = tomllib.loads((Path(__file__).parent / "pyproject.toml").read_text())["project"]["version"]
 
 forecaster = Forecaster()
+# Clients receive this on connecting. Some cut it off around 2,000 characters, and some never show
+# it to the model, so rules that matter most are repeated in tool descriptions and errors.
+INSTRUCTIONS = f"""Wind forecasts for paragliding launches, from the HRRR and RRFS weather models.
+
+Sites: {", ".join(f"{site.key} ({site.name})" for site in SITES.values())}.
+
+Choosing a tool:
+- Upcoming days: get_flyable_days. It covers every day the models reach, so call it once per site.
+- One day in detail: get_launch_wind.
+- Past days: get_past_days. Ask for a range in one call, not one call per day.
+- A site's limits, launches, notes and club page: list_sites.
+
+Past days come from a slow archive that refuses simultaneous requests:
+- Make one past-day call at a time and wait for the answer. It can take 50 seconds.
+- If it says it is busy, stop. Other sites and dates will fail too. Tell the user, and wait at least
+  a minute before trying again.
+
+Answering:
+- Verdicts cover only wind direction and sustained speed at one hour of the day. They don't cover
+  gusts, thermals, storms or clouds, so mention strong gusts and any aloft_warning.
+- Name the launch when only some suit the day, and say when one is for experts only.
+- Say when the models disagree. Past days are what the models said, not measurements.
+- Pass on a site's notes when they matter. This helps with planning and doesn't replace checking
+  conditions at launch, so never tell someone it is safe to fly.
+"""
+
 mcp = MCPServer(
     "pg-wx-mcp",
     version=VERSION,
-    instructions="Forecast wind for paragliding launches. Sites: "
-    + ", ".join(f"{site.key} ({site.name})" for site in SITES.values()),
+    instructions=INSTRUCTIONS,
 )
 
 
@@ -126,9 +151,8 @@ async def list_sites() -> list[SiteInfo]:
     """List every paragliding launch the other tools can forecast, and the limits each is judged by.
 
     A day is as good as its best launch. Each model is judged on the worse of its surface and
-    launch-altitude winds. If one model rules a
-    launch out and another doesn't, it is a maybe. Gusts and wind aloft only add warnings. Pass on
-    a site's `notes` when they matter, and point to its `info_url` for access and local rules.
+    launch-altitude winds. If one model rules a launch out and another doesn't, it is a maybe.
+    Gusts and wind aloft only add warnings. Pass on a site's `notes` when they matter, and point to its `info_url` for access and local rules.
 
     :return: Each site's key, name, location, judging hour, limits, notes and club page.
     """
@@ -182,6 +206,10 @@ async def get_past_days(site: str, start: str, end: str | None = None) -> Histor
     Uses archived model forecasts from shortly before each day, not measurements, so say so when
     it matters. HRRR goes back to March 2021 and RRFS to September 2026. For more detail on one
     day, use get_launch_wind.
+
+    The archive is slow and refuses simultaneous requests. Make one call at a time, with a range
+    instead of a call per day. If it says it is busy, stop and tell the user, because other sites
+    and dates will fail too.
 
     :param site: Site key from list_sites, such as "lookout-golden".
     :param start: First day, YYYY-MM-DD.

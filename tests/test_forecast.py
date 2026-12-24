@@ -557,3 +557,102 @@ def test_experts_only_launch_is_never_suggested_without_saying_so():
 def test_matching_winds_are_spoken_once():
     wind = model_wind((106, 4), surface=(95, 4))
     assert "at 6800" not in outlook_text([wind])
+
+
+def archive_forecaster(handle) -> Forecaster:
+    """Build a forecaster with a custom archive.
+
+    :param handle: Async function that answers each request.
+    :return: The forecaster.
+    """
+    return Forecaster(httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+
+def test_models_are_not_asked_about_days_before_their_archive():
+    calls = []
+    history = asyncio.run(
+        make_forecaster(calls=calls).history(LOOKOUT, "2026-04-04", "2026-04-04", now=MORNING)
+    )
+    assert len(calls) == 1 and "ncep_hrrr_conus" in calls[0]
+    assert history.days[0].winds["RRFS"] == "has no data for that day"
+    # A range that reaches into the archive still asks both.
+    asyncio.run(
+        make_forecaster(calls=calls).history(LOOKOUT, "2026-09-20", "2026-09-30", now=MORNING)
+    )
+    assert len(calls) == 3
+
+
+def test_archive_requests_go_one_at_a_time():
+    running = most = 0
+
+    async def handle(request):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        params = request.url.params
+        return httpx.Response(200, json=past_fixture(params["models"], params["start_date"]))
+
+    async def ask():
+        forecaster = archive_forecaster(handle)
+        await asyncio.gather(
+            *(forecaster.history(site, "2026-12-19", "2026-12-20", now=MORNING)
+              for site in SITES.values())
+        )
+
+    asyncio.run(ask())
+    assert most == 1
+
+
+@pytest.mark.parametrize("trouble", ["refused", "timeout", "deadline"])
+@pytest.mark.parametrize("day", ["2026-04-04", "2026-12-19"])
+def test_archive_trouble_pauses_requests(monkeypatch, trouble, day):
+    calls = []
+    if trouble == "deadline":
+        monkeypatch.setattr("forecast.HISTORY_TIMEOUT_SECONDS", 0.05)
+
+    async def handle(request):
+        calls.append(request)
+        if trouble == "refused":
+            return httpx.Response(429, json={"reason": "Too many concurrent requests"})
+        if trouble == "timeout":
+            raise httpx.ReadTimeout("slow")
+        await asyncio.sleep(5)
+
+    async def ask():
+        forecaster = archive_forecaster(handle)
+        for site in (LOOKOUT, find_site("boulder")):
+            with pytest.raises(ForecastError, match="archive is busy"):
+                await forecaster.history(site, day, day, now=MORNING)
+        assert len(calls) == 1
+        # Once the pause is over, it asks again.
+        forecaster._history_paused_until = 0
+        with pytest.raises(ForecastError):
+            await forecaster.history(LOOKOUT, day, day, now=MORNING)
+        assert len(calls) == 2
+
+    asyncio.run(ask())
+
+
+def test_other_archive_failures_do_not_pause():
+    async def handle(request):
+        return httpx.Response(503)
+
+    with pytest.raises(ForecastError, match="archive isn't responding"):
+        asyncio.run(
+            archive_forecaster(handle).history(LOOKOUT, "2026-04-04", "2026-04-04", now=MORNING)
+        )
+
+
+def test_failures_are_logged_briefly(caplog):
+    async def handle(request):
+        return httpx.Response(429, json={"reason": "Too many concurrent requests"})
+
+    with caplog.at_level("INFO"), pytest.raises(ForecastError):
+        asyncio.run(
+            archive_forecaster(handle).history(LOOKOUT, "2026-04-04", "2026-04-04", now=MORNING)
+        )
+    (record,) = caplog.records
+    assert "ncep_hrrr_conus" in record.message and "Too many concurrent" in record.message
+    assert "hPa" not in record.message and len(record.message) < 400

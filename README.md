@@ -22,7 +22,9 @@ curl 'http://localhost:8787/pg-wx-mcp/flyable?site=lookout-golden'
 
 HRRR reaches about two days out and RRFS about three.
 
-Past dates use Open-Meteo's archive of the same models, back to March 23, 2021 for HRRR and September 26, 2026 for RRFS. They show what the models said shortly beforehand, not what was measured. Over MCP, `get_past_days` judges a range of up to 92 days at once.
+Past dates use Open-Meteo's archive of the same models, back to March 23, 2021 for HRRR and September 26, 2026 for RRFS. They show what the models said shortly beforehand, not what was measured. Over MCP, `get_past_days` judges a range of up to 92 days at once. The archive can be slow and refuses simultaneous requests, so the app sends one at a time and pauses for a minute after a timeout or refusal.
+
+Over MCP, the server also sends assistants guidance on which tool to use and how to treat the results. It is `INSTRUCTIONS` in `app.py`.
 
 ## How days are judged
 

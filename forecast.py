@@ -16,6 +16,7 @@ model never hides the other.
 """
 
 import asyncio
+import logging
 import math
 import time
 from collections import Counter
@@ -43,14 +44,18 @@ STRONG_MPH = 15
 VERDICTS = ("flyable", "maybe", "not flyable")
 FORECAST_DAYS = 5
 CACHE_SECONDS = 600
-# HRRR winds above the surface start here in the archive. RRFS only starts in September 2026.
-HISTORY_START = date(2021, 3, 23)
+# When winds above the surface start in the archive. Asking for earlier days returns only blanks,
+# and can still take 20 seconds.
+HISTORY_STARTS = {"ncep_hrrr_conus": date(2021, 3, 23), "ncep_rrfs_conus": date(2026, 9, 26)}
+HISTORY_START = min(HISTORY_STARTS.values())
 MAX_HISTORY_DAYS = 92
 # Each distinct past range is its own entry, so cap them to keep memory bounded.
 MAX_HISTORY_CACHED = 16
 TIMEOUT_SECONDS = 15
 # The archive takes about 20 seconds for a full range, longer when it is cold.
 HISTORY_TIMEOUT_SECONDS = 50
+# How long to leave the archive alone after it times out or refuses a request.
+HISTORY_PAUSE_SECONDS = 60
 FEET_PER_METER = 3.28084
 COMPASS = (
     "north", "north-northeast", "northeast", "east-northeast",
@@ -58,6 +63,10 @@ COMPASS = (
     "south", "south-southwest", "southwest", "west-southwest",
     "west", "west-northwest", "northwest", "north-northwest",
 )
+
+logger = logging.getLogger(__name__)
+# httpx logs whole addresses, which run to thousands of characters here. `_get_json` logs instead.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 class ForecastError(Exception):
@@ -996,6 +1005,8 @@ class Forecaster:
         self._cache: dict[tuple[Site, str], tuple[float, ModelData]] = {}
         self._history: dict[tuple[Site, str, date, date], ModelData] = {}
         self._lock = asyncio.Lock()
+        self._history_lock = asyncio.Lock()
+        self._history_paused_until = 0.0
 
     async def _get_json(
         self, url: str, params: dict | None = None, timeout: float = TIMEOUT_SECONDS
@@ -1007,9 +1018,27 @@ class Forecaster:
         :param timeout: Seconds to wait before giving up.
         :return: Decoded body.
         """
-        response = await self._client.get(url, params=params, timeout=timeout)
-        response.raise_for_status()
-        return response.json()
+        query = params or {}
+        parts = [str(query[k]) for k in ("models", "latitude", "longitude", "start_date", "end_date")
+                 if k in query]
+        label = " ".join([url.removeprefix("https://"), *parts])
+        started = time.monotonic()
+        # Stays this way if the caller's own deadline cancels the request.
+        outcome = "gave up waiting"
+        try:
+            response = await self._client.get(url, params=params, timeout=timeout)
+            outcome = str(response.status_code)
+            if response.is_error:
+                # Open-Meteo explains refusals here, such as which limit was reached.
+                outcome += f" {response.text[:200]}"
+            response.raise_for_status()
+            return response.json()
+        except httpx.RequestError as error:
+            outcome = type(error).__name__
+            raise
+        finally:
+            level = logging.INFO if outcome == "200" else logging.WARNING
+            logger.log(level, "%s: %s in %.1fs", label, outcome, time.monotonic() - started)
 
     async def _latest_run(self, model_id: str, timezone: str) -> datetime | None:
         """Look up when the model's newest run started.
@@ -1050,25 +1079,41 @@ class Forecaster:
         return data
 
     async def _fetch_past(
-        self, site: Site, model_id: str, start: date, end: date
+        self, site: Site, model_id: str, start: date, end: date, deadline: float
     ) -> ModelData | None:
-        """Get one model's archived data.
+        """Get one model's archived data, waiting for any other archive request to finish first.
 
         :param site: Launch to fetch for.
         :param model_id: Open-Meteo model identifier.
         :param start: First local day.
         :param end: Last local day, inclusive.
-        :return: Fetched data, or None if Open-Meteo failed.
+        :param deadline: Event loop time to give up at.
+        :return: Fetched data, or None if Open-Meteo failed or is being left alone.
         """
+        if end < HISTORY_STARTS[model_id]:
+            return ModelData({"hourly": {"time": []}}, None, archived=True)
         key = (site, model_id, start, end)
         if key in self._history:
             return self._history[key]
         params = self._params(site, model_id) | {
             "start_date": start.isoformat(), "end_date": end.isoformat(),
         }
+        sent = False
         try:
-            forecast = await self._get_json(HISTORY_URL, params, HISTORY_TIMEOUT_SECONDS)
-        except (httpx.HTTPError, ValueError):
+            # Open-Meteo refuses simultaneous archive requests, and seems to count ones we gave up
+            # on. So send one at a time, and pause after trouble instead of adding to it.
+            async with asyncio.timeout_at(deadline), self._history_lock:
+                if key in self._history:
+                    return self._history[key]
+                if time.monotonic() < self._history_paused_until:
+                    return None
+                sent = True
+                forecast = await self._get_json(HISTORY_URL, params, HISTORY_TIMEOUT_SECONDS)
+        except (httpx.HTTPError, ValueError, TimeoutError) as error:
+            refused = isinstance(error, httpx.HTTPStatusError) and error.response.status_code == 429
+            timed_out = isinstance(error, (httpx.TimeoutException, TimeoutError))
+            if sent and (refused or timed_out):
+                self._history_paused_until = time.monotonic() + HISTORY_PAUSE_SECONDS
             return None
         data = ModelData(forecast, None, archived=True)
         while len(self._history) >= MAX_HISTORY_CACHED:
@@ -1134,11 +1179,22 @@ class Forecaster:
         :param end: Last local day, inclusive.
         :return: Data per model in `MODELS` order.
         """
-        fetched = await asyncio.gather(
-            *(self._fetch_past(site, m, start, end) for m in MODELS.values())
-        )
-        if not any(fetched):
-            raise ForecastError("The weather service isn't responding. Try again in a few minutes.")
+        # The models share one deadline, so a slow archive can't keep the caller waiting twice.
+        deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT_SECONDS
+        fetched = [
+            await self._fetch_past(site, model_id, start, end, deadline)
+            for model_id in MODELS.values()
+        ]
+        # A model whose archive starts later has no hours. That alone mustn't hide a failure.
+        if None in fetched and not any(data and data.forecast["hourly"]["time"] for data in fetched):
+            if time.monotonic() < self._history_paused_until:
+                raise ForecastError(
+                    "The weather archive is busy. Wait a minute before asking about past days at"
+                    " any site. Upcoming days still work."
+                )
+            raise ForecastError(
+                "The weather archive isn't responding. Try past days again in a few minutes."
+            )
         return fetched
 
     async def report(

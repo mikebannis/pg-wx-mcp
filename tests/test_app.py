@@ -124,3 +124,16 @@ def test_server_reports_its_version(client):
     accept = {"accept": "application/json, text/event-stream"}
     result = client.post("/pg-wx-mcp/mcp", json=body, headers=accept).json()["result"]
     assert result["serverInfo"]["version"] == app_module.VERSION
+
+
+def test_instructions_reach_clients_whole(client):
+    body = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+        "protocolVersion": "2025-06-18", "capabilities": {},
+        "clientInfo": {"name": "test", "version": "1"},
+    }}
+    headers = {"accept": "application/json, text/event-stream"}
+    result = client.post("/pg-wx-mcp/mcp", json=body, headers=headers).json()["result"]
+    assert "one past-day call at a time" in result["instructions"]
+    assert all(key in result["instructions"] for key in app_module.SITES)
+    # Some clients cut instructions off around here.
+    assert len(result["instructions"]) < 2000
