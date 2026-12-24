@@ -4,7 +4,7 @@ import asyncio
 import copy
 import dataclasses
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -12,8 +12,8 @@ import httpx
 import pytest
 
 from forecast import (
-    LOOKOUT, MODELS, SITES, Arc, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelWind, Wind, best_launches,
-    build_profile, choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, find_site, in_arcs, interpolate,
+    LOOKOUT, MODELS, SITES, Arc, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, Wind, best_launches,
+    build_profile, choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, find_run, find_site, in_arcs, interpolate,
     judge_day, summarize_outlook,
 )
 
@@ -81,7 +81,11 @@ def make_forecaster(down=(), calls=None) -> Forecaster:
             calls.append(str(request.url))
         if request.url.path.endswith("meta.json"):
             stamp = int(datetime(2026, 12, 23, 9, tzinfo=DENVER).timestamp())
-            return httpx.Response(200, json={"last_run_initialisation_time": stamp})
+            return httpx.Response(200, json={
+                "last_run_initialisation_time": stamp,
+                "last_run_availability_time": stamp + 5400,
+                "update_interval_seconds": 3600 if "hrrr" in request.url.path else 21600,
+            })
         model = request.url.params["models"]
         if request.url.host.startswith("historical"):
             # Serve the saved days under whatever dates were asked for.
@@ -656,3 +660,140 @@ def test_failures_are_logged_briefly(caplog):
     (record,) = caplog.records
     assert "ncep_hrrr_conus" in record.message and "Too many concurrent" in record.message
     assert "hPa" not in record.message and len(record.message) < 400
+
+
+def utc(day, hour, minute=0) -> datetime:
+    """Build a December 2026 time.
+
+    :param day: Day of the month.
+    :param hour: Hour in UTC.
+    :param minute: Minute.
+    :return: The time.
+    """
+    return datetime(2026, 12, day, hour, minute, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("name", "latest", "target", "started", "expected"),
+    [
+        # Within 18 hours, the newest hourly run counts and the next one replaces it.
+        ("HRRR", utc(23, 23), utc(24, 17), utc(23, 23), utc(24, 1, 31)),
+        # Past that, only the 00, 06, 12 and 18Z runs do.
+        ("HRRR", utc(23, 23), utc(24, 19), utc(23, 18), utc(24, 1, 31)),
+        ("HRRR", utc(24, 1), utc(25, 19), utc(24, 0), utc(24, 7, 31)),
+        # Once the hour has started, no later run forecasts it.
+        ("HRRR", utc(23, 23), utc(23, 19), utc(23, 19), None),
+        ("RRFS", utc(23, 18), utc(26, 19), utc(23, 18), utc(24, 1, 31)),
+    ],
+)
+def test_run_behind_each_hour(name, latest, target, started, expected):
+    interval = timedelta(hours=1 if name == "HRRR" else 6)
+    # Results arrive 91 minutes after each run starts.
+    run = ModelRun(latest, latest + timedelta(minutes=91), interval)
+    timing = find_run(name, run, target)
+    if name == "RRFS":
+        expected = latest + interval + timedelta(minutes=91)
+    assert (timing.started, timing.next_expected) == (started, expected)
+
+
+def test_freshness_is_reported():
+    forecaster = make_forecaster()
+    report = asyncio.run(forecaster.report(LOOKOUT, "tomorrow", now=MORNING))
+    outlook = asyncio.run(forecaster.outlook(LOOKOUT, now=MORNING))
+    for answer in (report, outlook):
+        assert "HRRR for" in answer.freshness and "RRFS for" in answer.freshness
+        assert "newer run expected around" in answer.freshness
+        assert "OLD COPY" not in answer.freshness and "isn't responding" not in answer.summary
+        assert "Open-Meteo" in answer.source
+    past = asyncio.run(forecaster.report(LOOKOUT, "2026-12-19", now=MORNING))
+    assert past.freshness == "" and past.winds[0].fetched_minutes_ago is None
+
+
+def age_cache(forecaster, minutes, model_ids=tuple(MODELS.values())):
+    """Make saved forecasts look older.
+
+    :param forecaster: Forecaster whose cache to change.
+    :param minutes: Minutes to add.
+    :param model_ids: Models to change.
+    """
+    for key, (fetched_at, data) in forecaster._cache.items():
+        if key[1] in model_ids:
+            forecaster._cache[key] = (fetched_at - minutes * 60, data)
+
+
+def test_old_copy_is_used_and_labeled_when_service_is_down():
+    down, calls = [], []
+    forecaster = make_forecaster(down=down, calls=calls)
+
+    async def ask():
+        await forecaster.outlook(LOOKOUT, now=MORNING)
+        age_cache(forecaster, 29)
+        assert "isn't responding" not in (await forecaster.outlook(LOOKOUT, now=MORNING)).summary
+        assert len(calls) == 4
+
+        down.extend(MODELS.values())
+        age_cache(forecaster, 11)
+        old = await forecaster.outlook(LOOKOUT, now=MORNING)
+        assert old.summary.startswith(
+            "The weather service isn't responding, so this forecast is from 40 minutes ago. "
+        )
+        assert "OLD COPY, downloaded 40 minutes ago" in old.freshness
+        assert old.days[0].winds[0].stale
+        # The next caller gets the old copy straight away instead of waiting for another failure.
+        attempts = len(calls)
+        await forecaster.report(LOOKOUT, now=MORNING)
+        assert len(calls) == attempts
+
+        # Recovery replaces it.
+        down.clear()
+        forecaster._retry_at.clear()
+        assert "isn't responding" not in (await forecaster.outlook(LOOKOUT, now=MORNING)).summary
+
+        down.extend(MODELS.values())
+        age_cache(forecaster, 181)
+        with pytest.raises(ForecastError, match="isn't responding"):
+            await forecaster.outlook(LOOKOUT, now=MORNING)
+
+    asyncio.run(ask())
+
+
+def test_only_the_failed_model_is_labeled_old():
+    down = []
+    forecaster = make_forecaster(down=down)
+
+    async def ask():
+        await forecaster.outlook(LOOKOUT, now=MORNING)
+        down.append("ncep_hrrr_conus")
+        age_cache(forecaster, 120)
+        return await forecaster.report(LOOKOUT, "tomorrow", now=MORNING)
+
+    report = asyncio.run(ask())
+    assert "so H-triple-R is from 2 hours ago." in report.summary
+    assert [wind.stale for wind in report.winds] == [True, False]
+
+
+def test_slow_site_does_not_hold_up_another():
+    async def ask():
+        release = asyncio.Event()
+        finished = []
+        normal = make_forecaster()
+
+        async def handle(request):
+            if request.url.params.get("latitude") == str(LOOKOUT.latitude):
+                await release.wait()
+            return await normal._client._transport.handle_async_request(request)
+
+        forecaster = Forecaster(httpx.AsyncClient(transport=httpx.MockTransport(handle)))
+
+        async def outlook(site):
+            await forecaster.outlook(site, now=MORNING)
+            finished.append(site.key)
+
+        slow = asyncio.create_task(outlook(LOOKOUT))
+        await asyncio.sleep(0.01)
+        await asyncio.wait_for(outlook(find_site("boulder")), 2)
+        release.set()
+        await slow
+        return finished
+
+    assert asyncio.run(ask()) == ["boulder", "lookout-golden"]

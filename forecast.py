@@ -2,7 +2,8 @@
 
 Data comes from Open-Meteo, which serves both models as JSON. The flow for one request is:
 
-1. Fetch a few days of hourly wind for each model (cached briefly).
+1. Fetch a few days of hourly wind for each model. Copies are reused for half an hour, or for a few
+   hours, labeled as old, if Open-Meteo is down.
 2. Pick the day: the one asked for, else today, else tomorrow once the sun has set at launch.
 3. For each model, build a vertical wind profile at the target hour and interpolate to the
    target altitude.
@@ -19,10 +20,10 @@ import asyncio
 import logging
 import math
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, timedelta
 from typing import NamedTuple
 from zoneinfo import ZoneInfo
 
@@ -43,7 +44,13 @@ STRONG_MPH = 15
 # Best to worst.
 VERDICTS = ("flyable", "maybe", "not flyable")
 FORECAST_DAYS = 5
-CACHE_SECONDS = 600
+CACHE_SECONDS = 1800
+# How old a saved forecast can get and still be used, labeled as old, when Open-Meteo is down.
+STALE_SECONDS = 3 * 3600
+# While serving a saved forecast, how long to wait between attempts to replace it.
+RETRY_SECONDS = 60
+# Open-Meteo's license requires credit.
+SOURCE = "Weather data by Open-Meteo.com (CC BY 4.0), from NOAA's HRRR and RRFS models"
 # When winds above the surface start in the archive. Asking for earlier days returns only blanks,
 # and can still take 20 seconds.
 HISTORY_STARTS = {"ncep_hrrr_conus": date(2021, 3, 23), "ncep_rrfs_conus": date(2026, 9, 26)}
@@ -304,17 +311,48 @@ class Level(NamedTuple):
 
 
 @dataclass(frozen=True)
+class ModelRun:
+    """The newest run of a model on Open-Meteo.
+
+    :param started: When the run started, which is when its weather observations are from.
+    :param available: When its results arrived on Open-Meteo.
+    :param interval: Time between runs.
+    """
+
+    started: datetime
+    available: datetime
+    interval: timedelta
+
+
+@dataclass(frozen=True)
+class RunTiming:
+    """Which run a forecast hour comes from.
+
+    :param started: When that run started, or None if unknown.
+    :param next_expected: Roughly when a newer run covering the hour should arrive, or None if
+        unknown or if no newer run will cover it.
+    """
+
+    started: datetime | None = None
+    next_expected: datetime | None = None
+
+
+@dataclass(frozen=True)
 class ModelData:
     """Raw data fetched for one model.
 
     :param forecast: Decoded Open-Meteo forecast response.
-    :param latest_run: Start time of the model's newest run, or None if unknown.
+    :param latest_run: The model's newest run, or None if unknown.
     :param archived: Whether this is past data from the archive.
+    :param fetched_minutes_ago: Age of this copy.
+    :param stale: Whether this is an old copy used because Open-Meteo failed.
     """
 
     forecast: dict
-    latest_run: datetime | None
+    latest_run: ModelRun | None
     archived: bool = False
+    fetched_minutes_ago: int = 0
+    stale: bool = False
 
 
 @dataclass(frozen=True)
@@ -342,7 +380,11 @@ class ModelWind:
     :param surface: Wind 10 m above the model's own ground, which is usually well below launch.
     :param surface_gust_mph: Gust at the same height as `surface`, in mph.
     :param aloft: Winds at higher altitudes, lowest first.
-    :param latest_run: ISO local time of the newest run on the server, if known.
+    :param run_started: ISO local time the model run behind these numbers started, if known.
+    :param next_run_expected: ISO local time a newer run should arrive, roughly. None if unknown or
+        if no newer run will cover this hour.
+    :param fetched_minutes_ago: How long ago the numbers were downloaded; None for past days.
+    :param stale: Whether this is an old copy, used because the weather service isn't responding.
     :param problem: Why there is no forecast, if there isn't one.
     """
 
@@ -351,7 +393,10 @@ class ModelWind:
     surface: Wind | None = None
     surface_gust_mph: int | None = None
     aloft: list[Wind] = field(default_factory=list)
-    latest_run: str | None = None
+    run_started: str | None = None
+    next_run_expected: str | None = None
+    fetched_minutes_ago: int | None = None
+    stale: bool = False
     problem: str | None = None
 
 
@@ -383,6 +428,9 @@ class WindReport:
     :param verdict: "flyable", "maybe" or "not flyable", or None if no model has data.
     :param reasons: Which model, height and limit kept the day from being flyable.
     :param launches: One entry per launch, or empty if no model has data.
+    :param freshness: How old each model's numbers are and when newer ones are expected. Empty for
+        past days.
+    :param source: Credit for the data.
     """
 
     summary: str
@@ -393,6 +441,8 @@ class WindReport:
     verdict: str | None = None
     reasons: list[str] = field(default_factory=list)
     launches: list[LaunchOutlook] = field(default_factory=list)
+    freshness: str = ""
+    source: str = SOURCE
 
 
 class Problem(NamedTuple):
@@ -437,11 +487,16 @@ class Outlook:
     :param summary: Plain sentences suitable for reading aloud.
     :param site: Launch name.
     :param days: One entry per day, soonest first.
+    :param freshness: How old each model's numbers are for the first day and when newer ones are
+        expected. Later days can come from an older run; see each day's `winds`.
+    :param source: Credit for the data.
     """
 
     summary: str
     site: str
     days: list[DayOutlook]
+    freshness: str = ""
+    source: str = SOURCE
 
 
 @dataclass(frozen=True)
@@ -471,11 +526,13 @@ class History:
     :param summary: Plain sentence counting the verdicts.
     :param site: Launch name.
     :param days: One entry per day, oldest first.
+    :param source: Credit for the data.
     """
 
     summary: str
     site: str
     days: list[PastDay]
+    source: str = SOURCE
 
 
 @dataclass(frozen=True)
@@ -571,6 +628,36 @@ def to_wind(level: Level) -> Wind:
     )
 
 
+def find_run(name: str, latest: ModelRun | None, target: datetime) -> RunTiming:
+    """Work out which run supplies one forecast hour, and when a newer one should replace it.
+
+    :param name: Model name.
+    :param latest: The model's newest run, or None if unknown.
+    :param target: Forecast hour.
+    :return: The run's timing.
+    """
+    if latest is None:
+        return RunTiming()
+
+    def covers(started: datetime) -> bool:
+        # HRRR runs hourly, but only every sixth run goes past 18 hours. Open-Meteo fills the
+        # hours a short run lacks from the last long one.
+        long_run = name != "HRRR" or started.astimezone(UTC).hour % 6 == 0
+        reach = {"HRRR": 48, "RRFS": 84}[name] if long_run else 18
+        return started <= target <= started + timedelta(hours=reach)
+
+    # Two days of runs is as far back as any hour still being forecast can come from.
+    steps = range(int(timedelta(days=2) / latest.interval) + 1)
+    older = (latest.started - latest.interval * n for n in steps)
+    newer = (latest.started + latest.interval * n for n in steps if n)
+    following = next(filter(covers, newer), None)
+    return RunTiming(
+        started=next(filter(covers, older), None),
+        # Assume the next run takes as long to arrive as the last one did.
+        next_expected=following and latest.available + (following - latest.started),
+    )
+
+
 def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> ModelWind:
     """Turn one model's raw data into an answer.
 
@@ -583,9 +670,8 @@ def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> Model
     if data is None:
         return ModelWind(name, problem="could not be reached")
 
-    run = data.latest_run.isoformat() if data.latest_run else None
     problem = "has no data for that day" if data.archived else "has no forecast for that time yet"
-    no_forecast = ModelWind(name, latest_run=run, problem=problem)
+    no_forecast = ModelWind(name, problem=problem)
     target = f"{day.isoformat()}T{site.hour:02d}:00"
     hourly = data.forecast["hourly"]
     if target not in hourly["time"]:
@@ -600,13 +686,19 @@ def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> Model
     has_surface = profile[0].height_m == data.forecast["elevation"] + SURFACE_HEIGHTS_M[0]
     gust = hourly["wind_gusts_10m"][index]
     aloft = [interpolate(profile, altitude / FEET_PER_METER) for altitude in site.aloft_altitudes_ft]
+    zone = ZoneInfo(site.timezone)
+    hour = datetime(day.year, day.month, day.day, site.hour, tzinfo=zone)
+    run = find_run(name, data.latest_run, hour)
     return ModelWind(
         model=name,
         launch=to_wind(launch),
         surface=to_wind(profile[0]) if has_surface else None,
         surface_gust_mph=None if gust is None else round(gust),
         aloft=[to_wind(level) for level in aloft if level],
-        latest_run=run,
+        run_started=run.started and run.started.astimezone(zone).isoformat(),
+        next_run_expected=run.next_expected and run.next_expected.astimezone(zone).isoformat(),
+        fetched_minutes_ago=None if data.archived else data.fetched_minutes_ago,
+        stale=data.stale,
     )
 
 
@@ -737,6 +829,74 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
         else:
             parts.append(f"{name}: {describe_model(wind)}.")
     return " ".join(parts)
+
+
+def describe_age(minutes: float) -> str:
+    """Phrase a length of time.
+
+    :param minutes: Length in minutes.
+    :return: Text such as "45 minutes" or "3 hours".
+    """
+    if minutes < 90:
+        return f"{round(minutes)} minute{'' if round(minutes) == 1 else 's'}"
+    return f"{round(minutes / 60)} hours"
+
+
+def describe_freshness(day: date, now: datetime, winds: list[ModelWind]) -> str:
+    """Say how old each model's numbers are and when newer ones are expected.
+
+    :param day: Local day the winds are for.
+    :param now: Current local time at the launch.
+    :param winds: One entry per model.
+    :return: Plain sentences, or an empty string if no model has a forecast.
+    """
+
+    def clock(time: datetime) -> str:
+        return time.strftime("%-I:%M %p" if time.date() == now.date() else "%-I:%M %p %A")
+
+    parts = []
+    for wind in winds:
+        if wind.launch is None:
+            continue
+        text = f"{wind.model} for {day:%A}: "
+        if wind.run_started:
+            started = datetime.fromisoformat(wind.run_started)
+            age = describe_age((now - started).total_seconds() / 60)
+            text += f"from the run started at {clock(started)}, {age} ago"
+        else:
+            text += "run time unknown"
+        if wind.next_run_expected:
+            expected = datetime.fromisoformat(wind.next_run_expected)
+            due = f"around {clock(expected)}" if expected > now else "any time now"
+            text += f"; newer run expected {due}"
+        elif wind.run_started:
+            text += "; no newer run will cover this hour"
+        if wind.stale:
+            text += (
+                f". OLD COPY, downloaded {describe_age(wind.fetched_minutes_ago)} ago, because the"
+                " weather service isn't responding"
+            )
+        parts.append(f"{text}.")
+    return " ".join(parts)
+
+
+def warn_if_stale(summary: str, winds: list[ModelWind]) -> str:
+    """Put a spoken warning ahead of a summary built on old data.
+
+    :param summary: Spoken summary.
+    :param winds: One entry per model.
+    :return: The summary, with a warning first if any model's numbers are an old copy.
+    """
+    stale = [wind for wind in winds if wind.stale]
+    if not stale:
+        return summary
+    age = describe_age(max(wind.fetched_minutes_ago for wind in stale))
+    if len(stale) == len(winds):
+        subject = "this forecast is"
+    else:
+        names = [SPOKEN_NAMES.get(wind.model, wind.model) for wind in stale]
+        subject = f"{join_words(names)} is"
+    return f"The weather service isn't responding, so {subject} from {age} ago. {summary}"
 
 
 def find_problems(wind: Wind, site: Site, launch: Launch) -> list[Problem]:
@@ -1004,7 +1164,9 @@ class Forecaster:
         self._client = client or httpx.AsyncClient(timeout=TIMEOUT_SECONDS)
         self._cache: dict[tuple[Site, str], tuple[float, ModelData]] = {}
         self._history: dict[tuple[Site, str, date, date], ModelData] = {}
-        self._lock = asyncio.Lock()
+        self._retry_at: dict[tuple[Site, str], float] = {}
+        # One per site, so a slow fetch for one never holds up another.
+        self._locks: defaultdict[Site, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._history_lock = asyncio.Lock()
         self._history_paused_until = 0.0
 
@@ -1040,42 +1202,59 @@ class Forecaster:
             level = logging.INFO if outcome == "200" else logging.WARNING
             logger.log(level, "%s: %s in %.1fs", label, outcome, time.monotonic() - started)
 
-    async def _latest_run(self, model_id: str, timezone: str) -> datetime | None:
-        """Look up when the model's newest run started.
+    async def _latest_run(self, model_id: str) -> ModelRun | None:
+        """Look up the model's newest run.
 
         :param model_id: Open-Meteo model identifier.
-        :param timezone: IANA timezone to express the time in.
-        :return: Run start time, or None if it can't be determined.
+        :return: The run, or None if it can't be determined.
         """
-        # This is the newest run on the server. A forecast hour beyond that run's range is
-        # filled from an earlier, longer run, so treat it as "how current", not provenance.
         try:
             meta = await self._get_json(META_URL.format(model=model_id))
-            stamp = meta["last_run_initialisation_time"]
-            return datetime.fromtimestamp(stamp, ZoneInfo(timezone))
+            interval = timedelta(seconds=meta["update_interval_seconds"])
+            if interval <= timedelta(0):
+                return None
+            return ModelRun(
+                started=datetime.fromtimestamp(meta["last_run_initialisation_time"], UTC),
+                available=datetime.fromtimestamp(meta["last_run_availability_time"], UTC),
+                interval=interval,
+            )
         except (httpx.HTTPError, ValueError, KeyError, TypeError):
             return None
 
     async def _fetch(self, site: Site, model_id: str) -> ModelData | None:
-        """Get one model's data, from cache when fresh.
+        """Get one model's data, from cache when fresh or when Open-Meteo is down.
 
         :param site: Launch to fetch for.
         :param model_id: Open-Meteo model identifier.
-        :return: Fetched data, or None if Open-Meteo failed.
+        :return: The data, marked stale if it is an old copy, or None if there is nothing usable.
         """
-        cached = self._cache.get((site, model_id))
-        if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
-            return cached[1]
+        key = (site, model_id)
+
+        def saved(max_age: float, stale: bool = False) -> ModelData | None:
+            if key not in self._cache:
+                return None
+            fetched_at, data = self._cache[key]
+            age = time.monotonic() - fetched_at
+            if age >= max_age:
+                return None
+            return replace(data, fetched_minutes_ago=round(age / 60), stale=stale)
+
+        if fresh := saved(CACHE_SECONDS):
+            return fresh
+        # Each failed attempt can take 15 seconds, so don't make every caller wait for one.
+        if time.monotonic() < self._retry_at.get(key, 0) and (old := saved(STALE_SECONDS, True)):
+            return old
 
         params = self._params(site, model_id) | {"forecast_days": FORECAST_DAYS}
         try:
             forecast, run = await asyncio.gather(
-                self._get_json(FORECAST_URL, params), self._latest_run(model_id, site.timezone)
+                self._get_json(FORECAST_URL, params), self._latest_run(model_id)
             )
         except (httpx.HTTPError, ValueError):
-            return None
+            self._retry_at[key] = time.monotonic() + RETRY_SECONDS
+            return saved(STALE_SECONDS, stale=True)
         data = ModelData(forecast, run)
-        self._cache[(site, model_id)] = (time.monotonic(), data)
+        self._cache[key] = (time.monotonic(), data)
         return data
 
     async def _fetch_past(
@@ -1159,7 +1338,7 @@ class Forecaster:
         now = local_now(site, now)
         # The lock makes simultaneous first requests share one fetch instead of each hitting
         # Open-Meteo.
-        async with self._lock:
+        async with self._locks[site]:
             fetched = await asyncio.gather(*(self._fetch(site, m) for m in MODELS.values()))
 
         for data in fetched:
@@ -1219,7 +1398,7 @@ class Forecaster:
         has_data = any(wind.launch for wind in winds)
         outlook = judge_day(day, winds, site) if has_data else None
         return WindReport(
-            summary=summarize(site, day, now, winds),
+            summary=warn_if_stale(summarize(site, day, now, winds), winds),
             site=site.name,
             valid_time=datetime(
                 day.year, day.month, day.day, site.hour, tzinfo=now.tzinfo
@@ -1229,6 +1408,7 @@ class Forecaster:
             verdict=outlook.verdict if outlook else None,
             reasons=outlook.reasons if outlook else [],
             launches=outlook.launches if outlook else [],
+            freshness="" if day < now.date() else describe_freshness(day, now, winds),
         )
 
     async def outlook(self, site: Site, now: datetime | None = None) -> Outlook:
@@ -1252,7 +1432,13 @@ class Forecaster:
             days.append(judge_day(day, winds, site))
         if not days:
             raise ForecastError("The models have no forecast yet. Try again later.")
-        return Outlook(summarize_outlook(days, snapshot.now, site), site.name, days)
+        winds = days[0].winds
+        return Outlook(
+            summary=warn_if_stale(summarize_outlook(days, snapshot.now, site), winds),
+            site=site.name,
+            days=days,
+            freshness=describe_freshness(first, snapshot.now, winds),
+        )
 
     async def history(
         self, site: Site, start: str, end: str | None = None, now: datetime | None = None
