@@ -1,6 +1,6 @@
 # pg-wx-mcp
 
-Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers the 19 Colorado sites that [RMHPA](https://www.rmhpa.org/flying-sites) has pages for and doesn't mark closed, each judged on the wind at the hour that suits it, such as noon or 9 AM. `list_sites` gives their keys, hours and limits.
+Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers the 19 Colorado sites that [RMHPA](https://www.rmhpa.org/flying-sites) has pages for and doesn't mark closed, each judged on the wind at the hour that suits it, such as noon or 9 AM. `list_sites` gives their keys, hours and limits, and `find_sites_nearby` finds the ones within a distance of a place, with a brief outlook for each.
 
 Data comes from [Open-Meteo](https://open-meteo.com/), whose free tier is for non-commercial use.
 

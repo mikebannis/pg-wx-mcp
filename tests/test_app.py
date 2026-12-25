@@ -7,7 +7,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 import app as app_module
-from forecast import ForecastError, ModelWind, Outlook, Wind, WindReport
+from forecast import ForecastError, ModelWind, Nearby, Outlook, Wind, WindReport
 
 REPORT = WindReport("It's windy.", "Lookout", "2026-12-24T12:00:00-07:00", 6800,
                     [ModelWind("HRRR", Wind(296, "west-northwest", 28, 6800))])
@@ -34,6 +34,18 @@ class FakeForecaster:
         :return: The canned outlook.
         """
         return Outlook("Friday is flyable.", "Lookout", [])
+
+    async def nearby(self, latitude, longitude, radius_miles):
+        """Return an empty search that repeats what was asked.
+
+        :param latitude: Latitude searched around.
+        :param longitude: Longitude searched around.
+        :param radius_miles: Search radius.
+        :return: The empty result.
+        """
+        if radius_miles > 500:
+            raise ForecastError("Too far.")
+        return Nearby(f"{latitude} {longitude} {radius_miles:g}", [])
 
 
 @pytest.fixture
@@ -115,6 +127,20 @@ def test_list_sites_covers_every_site(client):
     assert lookout["limits"]["max_sustained_mph"] == 15
     north = lookout["limits"]["launches"][0]
     assert (north["name"], north["good_directions"]) == ("North", [{"start_deg": 45, "end_deg": 90}])
+
+
+def test_find_sites_nearby(client):
+    def search(**arguments):
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "find_sites_nearby", "arguments": {"latitude": 40, "longitude": -105.5} | arguments,
+        }}
+        accept = {"accept": "application/json, text/event-stream"}
+        return client.post("/pg-wx-mcp/mcp", json=body, headers=accept).json()["result"]
+
+    assert search()["structuredContent"]["summary"] == "40.0 -105.5 50"
+    assert search(radius_miles=20)["structuredContent"]["summary"] == "40.0 -105.5 20"
+    result = search(radius_miles=900)
+    assert result["isError"] and "Too far." in result["content"][0]["text"]
 
 
 def test_server_reports_its_version(client):
