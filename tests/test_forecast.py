@@ -469,6 +469,31 @@ def test_arcs_are_inclusive_and_cross_north():
         ("kenosha-pass", 0, "not flyable"),
         ("loveland-pass", 270, "flyable"), ("loveland-pass", 200, "maybe"),
         ("loveland-pass", 90, "not flyable"),
+        # The club gives only a facing for these two, so they never beat a maybe.
+        ("copper-mountain", 270, "maybe"), ("copper-mountain", 180, "not flyable"),
+        ("aspen", 90, "maybe"), ("aspen", 270, "maybe"), ("aspen", 180, "not flyable"),
+        ("glenwood-lookout", 200, "flyable"), ("glenwood-lookout", 130, "maybe"),
+        ("glenwood-lookout", 60, "not flyable"),
+        ("crested-butte", 290, "flyable"), ("crested-butte", 255, "maybe"),
+        ("crested-butte", 200, "not flyable"),
+        ("bellyache", 20, "flyable"), ("bellyache", 330, "maybe"),
+        ("bellyache", 250, "not flyable"),
+        ("peak-6", 270, "flyable"), ("peak-6", 305, "maybe"), ("peak-6", 90, "not flyable"),
+        ("glenwood-red-mountain", 90, "flyable"), ("glenwood-red-mountain", 40, "maybe"),
+        ("glenwood-red-mountain", 270, "not flyable"),
+        ("williams-peak", 200, "flyable"), ("williams-peak", 165, "maybe"),
+        ("williams-peak", 30, "not flyable"),
+        ("mt-victoria", 40, "flyable"), ("mt-victoria", 240, "maybe"),
+        ("mt-victoria", 180, "not flyable"),
+        ("stovepipe", 200, "flyable"), ("stovepipe", 150, "maybe"),
+        ("stovepipe", 0, "not flyable"),
+        ("villa-grove", 230, "flyable"), ("villa-grove", 275, "maybe"),
+        ("villa-grove", 90, "not flyable"),
+        ("the-duck", 270, "flyable"), ("the-duck", 235, "maybe"), ("the-duck", 90, "not flyable"),
+        ("douglas-pass", 225, "flyable"), ("douglas-pass", 165, "maybe"),
+        ("douglas-pass", 0, "not flyable"),
+        ("ottos-ridge", 80, "flyable"), ("ottos-ridge", 130, "maybe"),
+        ("ottos-ridge", 270, "not flyable"),
     ],
 )
 def test_each_site_judges_direction(key, degrees, verdict):
@@ -481,7 +506,8 @@ def test_site_settings_make_sense(site):
     assert site.altitude_ft < site.aloft_altitudes_ft[0]
     assert list(site.aloft_altitudes_ft) == sorted(site.aloft_altitudes_ft)
     assert site.notes
-    assert all(launch.good_directions for launch in site.launches)
+    assert 4000 < site.altitude_ft < 14000
+    assert all(launch.good_directions or launch.maybe_directions for launch in site.launches)
     assert len({launch.name for launch in site.launches}) == len(site.launches)
     assert site.info_url.startswith("https://")
 
