@@ -1,6 +1,6 @@
 # pg-wx-mcp
 
-Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers five Colorado sites, all judged on noon wind: `lookout-golden`, `boulder`, `mt-herman`, `kenosha-pass` and `loveland-pass`.
+Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers the 19 Colorado sites that [RMHPA](https://www.rmhpa.org/flying-sites) has pages for and doesn't mark closed, each judged on the wind at the hour that suits it, such as noon or 9 AM. `list_sites` gives their keys, hours and limits.
 
 Data comes from [Open-Meteo](https://open-meteo.com/), whose free tier is for non-commercial use.
 
@@ -32,9 +32,9 @@ Over MCP, the server also sends assistants guidance on which tool to use and how
 
 ## How days are judged
 
-Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmhpa.org/flying-sites) using the paraglider speeds. Each launch at a site has its own wind directions, and a day is as good as its best launch. At Lookout, for example, 50 degrees is flyable from North launch but only a maybe from South. Anything over the site's sustained limit, 15 mph at Lookout, rules out every launch. The worse of the surface and launch-altitude winds counts. A launch the club reserves for pilots very experienced there is never better than a maybe. The reply names the launches when only some of them suit the day. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged.
+Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmhpa.org/flying-sites) using the paraglider speeds. Each launch at a site has its own wind directions, and a day is as good as its best launch. At Lookout, for example, 50 degrees is flyable from North launch but only a maybe from South. Anything over the site's sustained limit, 15 mph at Lookout, rules out every launch. The worse of the surface and launch-altitude winds counts. A launch the club reserves for pilots very experienced there is never better than a maybe. The reply names the launches when only some of them suit the day. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged. The club gives no wind directions for Copper or Aspen, so wind that matches the way a launch faces there is only a maybe.
 
-Strong wind aloft adds a warning with the lowest altitude where it happens. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for Kenosha and Loveland, wind from any direction up to 18,000'. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
+Strong wind aloft adds a warning with the lowest altitude where it happens. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for the mountain and western sites, wind from any direction up to 18,000'. Villa Grove warns from 15 mph. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
 
 The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 15 mph limit". The `list_sites` tool returns each site's limits.
 

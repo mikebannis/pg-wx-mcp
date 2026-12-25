@@ -173,6 +173,16 @@ ANY_DIRECTION = (Arc(0, 360),)
 # Along the Front Range, west wind comes over the mountains behind launch and can rotor.
 FRONT_RANGE_LEE = (Arc(203, 337),)
 
+
+def up_to_18k(altitude_ft: int) -> tuple[int, ...]:
+    """List every 1,000 ft above a launch, up to the 18,000 ft the club uses for mountain sites.
+
+    :param altitude_ft: Launch altitude in feet.
+    :return: Altitudes in feet, lowest first.
+    """
+    return tuple(range(altitude_ft // 1000 * 1000 + 1000, 19000, 1000))
+
+
 LOOKOUT = Site(
     key="lookout-golden",
     name="Lookout Mountain",
@@ -280,7 +290,322 @@ LOVELAND = Site(
     "when winds aloft are very low.",
 )
 
-SITES = {site.key: site for site in (LOOKOUT, BOULDER, MT_HERMAN, KENOSHA, LOVELAND)}
+COPPER = Site(
+    key="copper-mountain",
+    name="Copper Mountain",
+    latitude=39.4734,
+    longitude=-106.1574,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=12,
+    launches=(
+        # The page gives no wind directions, only that launch faces west, so nothing beats a maybe.
+        Launch("Hallelujah Ridge", (), (Arc(248, 292),)),
+    ),
+    max_mph=12,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/copper-mountain",
+    notes="Open only on limited days, mostly in winter, with ski patrol and a site "
+    "coordinator. P4 and up. The club gives no wind directions, only that launch "
+    "faces west, so no day is better than a maybe.",
+)
+
+GLENWOOD_LOOKOUT = Site(
+    key="glenwood-lookout",
+    name="Glenwood Lookout Mountain",
+    latitude=39.5428,
+    longitude=-107.3003,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=16,
+    launches=(
+        Launch("North", (Arc(250, 285),), (Arc(240, 285),)),
+        Launch("Middle", (Arc(220, 270),), (Arc(180, 270),)),
+        Launch("South", (Arc(180, 230),), (Arc(120, 270),)),
+    ),
+    max_mph=15,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/glenwood---lookout-mtn",
+    notes="Not the Lookout Mountain in Golden. Judged at 4 PM, since the club favors late "
+    "afternoon and evening. P3 and up. Thunderstorms are common after noon, and "
+    "valley wind can cut an already long glide to the only landing zone.",
+)
+
+CRESTED_BUTTE = Site(
+    key="crested-butte",
+    name="Crested Butte",
+    latitude=38.8897,
+    longitude=-106.9455,
+    timezone="America/Denver",
+    altitude_ft=11300,
+    hour=12,
+    launches=(
+        Launch("Brown's", (Arc(270, 310),), (Arc(250, 325),)),
+    ),
+    max_mph=20,
+    aloft_altitudes_ft=up_to_18k(11300),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/crested-butte",
+    notes="Needs a local guide pilot, site paperwork and usually P4. The club says any "
+    "southerly wind is not good.",
+)
+
+BELLYACHE = Site(
+    key="bellyache",
+    name="Bellyache",
+    latitude=39.6600,
+    longitude=-106.6576,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=9,
+    launches=(
+        # The page says launch works from southeast through north to north-northwest, but calls
+        # anything outside southeast through north unfavorable.
+        Launch("Main", (Arc(338, 157),), (Arc(326, 337),)),
+    ),
+    max_mph=15,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/bellyache",
+    notes="A morning site, judged at 9 AM. West wind usually mixes down by noon. Private "
+    "property, open only through the club's relationship with the landowner. Wind at "
+    "the landing zone can be west when launch is east.",
+)
+
+PEAK_6 = Site(
+    key="peak-6",
+    name="Peak 6",
+    latitude=39.4957,
+    longitude=-106.1120,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=9,
+    launches=(
+        Launch("Main", (Arc(240, 300),), (Arc(250, 310),)),
+    ),
+    max_mph=10,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/peak-6",
+    notes="Judged at 9 AM, since mornings are the usual time. Wind can build quickly by 10 "
+    "AM. High altitude. Check the club page for landing rules at the Far East lot.",
+)
+
+GLENWOOD_RED = Site(
+    key="glenwood-red-mountain",
+    name="Glenwood Red Mountain",
+    latitude=39.5331,
+    longitude=-107.3417,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=9,
+    launches=(
+        Launch("Main", (Arc(60, 120),), (Arc(30, 130),)),
+    ),
+    max_mph=10,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/glenwood---red-mtn",
+    notes="Judged at 9 AM, since the club says it is usually best until about 10 AM. Access "
+    "is a private road, by the Glenwood Paragliding truck or on foot. Landing wind "
+    "can switch without warning.",
+)
+
+WILLIAMS = Site(
+    key="williams-peak",
+    name="Williams Peak",
+    latitude=39.9189,
+    longitude=-106.2861,
+    timezone="America/Denver",
+    altitude_ft=9450,
+    hour=16,
+    launches=(
+        # The page gives one ideal direction per launch. Each covers its 45 degree sector here.
+        Launch("Lower", (Arc(228, 272),), (Arc(200, 300),)),
+        Launch("Upper", (Arc(178, 222),), (Arc(160, 225),)),
+        Launch("Dinosaur", (Arc(293, 337),), (Arc(270, 340),)),
+    ),
+    max_mph=15,
+    aloft_altitudes_ft=up_to_18k(9450),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/williams-peak",
+    notes="Judged at 4 PM and at Lower launch's 9,450 ft. Upper launch, at 10,400 ft, is "
+    "better early in the morning. West or northwest wind causes rotor at Upper. Best "
+    "from April to October, when the road is dry. Don't fly if Green Mountain "
+    "Reservoir has whitecaps.",
+)
+
+MT_VICTORIA = Site(
+    key="mt-victoria",
+    name="Mt. Victoria",
+    latitude=39.5543,
+    longitude=-106.1152,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=9,
+    launches=(
+        Launch("East", (Arc(15, 60),), (Arc(10, 75),)),
+        Launch("West", (Arc(225, 250),), (Arc(200, 260),), experts_only=True),
+    ),
+    max_mph=10,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/mt.-victoria",
+    notes="Judged at 9 AM, before the west wind usually takes over. The club says not to "
+    "fly on strong north or south days because of rotor. West launch is only for "
+    "pilots very experienced here. Steep hike up.",
+)
+
+STOVEPIPE = Site(
+    key="stovepipe",
+    name="Stovepipe",
+    latitude=39.3933,
+    longitude=-108.7727,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=16,
+    launches=(
+        Launch("Main", (Arc(170, 220),), (Arc(140, 240),)),
+    ),
+    max_mph=17,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/stovepipe",
+    notes="Judged at 4 PM, which suits December to February. In summer the club says to "
+    "launch at 6 PM or later and strongly discourages midday, so this verdict is too "
+    "early in the day then. Launch leaves little room to abort.",
+)
+
+VILLA_GROVE = Site(
+    key="villa-grove",
+    name="Villa Grove",
+    latitude=38.2916,
+    longitude=-105.8822,
+    timezone="America/Denver",
+    altitude_ft=9760,
+    hour=10,
+    launches=(
+        Launch("Main", (Arc(220, 250),), (Arc(200, 260),)),
+        Launch("Upper", (Arc(200, 260),), (Arc(200, 280),)),
+    ),
+    max_mph=18,
+    aloft_altitudes_ft=up_to_18k(9760),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=15,
+    info_url="https://www.rmhpa.org/flying-sites/villa-grove",
+    notes="Judged at 10 AM. The club favors mornings or evenings in summer and early "
+    "afternoon in winter, and advises against midday paragliding in warm months. It "
+    "wants wind at 18,000 ft below 5 to 15 mph. Needs a high-clearance 4WD road and a "
+    "briefing from a local.",
+)
+
+THE_DUCK = Site(
+    key="the-duck",
+    name="The Duck",
+    latitude=39.5859,
+    longitude=-106.0410,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=15,
+    launches=(
+        # The page gives 270 as ideal. It covers its 45 degree sector here.
+        Launch("Main", (Arc(248, 292),), (Arc(230, 300),)),
+    ),
+    max_mph=15,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/the-duck",
+    notes="Judged at 3 PM. The club wants at least 5 mph, which the verdict doesn't check. "
+    "It also needs sun all day. Landing on the shoreline works only when the lake is "
+    "low, usually late summer and fall, and the club urges flying only then.",
+)
+
+DOUGLAS_PASS = Site(
+    key="douglas-pass",
+    name="Douglas Pass",
+    latitude=39.5989,
+    longitude=-108.7963,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=15,
+    launches=(
+        Launch("Main", (Arc(180, 270),), (Arc(160, 280),)),
+    ),
+    max_mph=15,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/douglas-pass",
+    notes="Judged at 3 PM. Afternoons bring big air, and evenings are for ridge soaring. "
+    "Private land used with permission. Landing wind can switch unexpectedly, "
+    "especially in the evening.",
+)
+
+OTTOS_RIDGE = Site(
+    key="ottos-ridge",
+    name="Otto's Ridge",
+    latitude=39.2777,
+    longitude=-108.9943,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=9,
+    launches=(
+        Launch("Main", (Arc(40, 120),), (Arc(20, 140),)),
+    ),
+    max_mph=15,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/otto's-ridge",
+    notes="Judged at 9 AM, since typical flying is dawn to late morning. The club lists "
+    "this site for information only and doesn't maintain it. Watch for vehicles in "
+    "the open desert.",
+)
+
+ASPEN = Site(
+    key="aspen",
+    name="Aspen",
+    latitude=39.1642,
+    longitude=-106.8273,
+    timezone="America/Denver",
+    altitude_ft=0,  # TODO: look up
+    hour=12,
+    launches=(
+        # The page gives no wind directions, only which way each launch faces.
+        Launch("Walsh's", (), (Arc(68, 112),)),
+        Launch("Ruthie's", (), (Arc(248, 292),)),
+    ),
+    max_mph=12,
+    aloft_altitudes_ft=up_to_18k(0),
+    aloft_warning_directions=ANY_DIRECTION,
+    aloft_warning_mph=20,
+    info_url="https://www.rmhpa.org/flying-sites/aspen",
+    notes="Needs permission from Parapente Aspen, whose rules come before the club page. P3 "
+    "and up. The club gives no wind directions, only that Walsh's faces east and "
+    "Ruthie's west, so no day is better than a maybe. It says southerly wind is "
+    "normally not good, and to stay out of gusts over 18 mph.",
+)
+
+SITES = {
+    site.key: site
+    for site in (
+        LOOKOUT, BOULDER, MT_HERMAN, KENOSHA, LOVELAND, COPPER, GLENWOOD_LOOKOUT, CRESTED_BUTTE,
+        BELLYACHE, PEAK_6, GLENWOOD_RED, WILLIAMS, MT_VICTORIA, STOVEPIPE, VILLA_GROVE,
+        THE_DUCK, DOUGLAS_PASS, OTTOS_RIDGE, ASPEN,
+    )
+}
 
 
 def find_site(key: str | None) -> Site:
