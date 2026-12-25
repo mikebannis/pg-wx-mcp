@@ -64,6 +64,10 @@ HISTORY_TIMEOUT_SECONDS = 50
 # How long to leave the archive alone after it times out or refuses a request.
 HISTORY_PAUSE_SECONDS = 60
 FEET_PER_METER = 3.28084
+EARTH_RADIUS_MILES = 3958.8
+MAX_RADIUS_MILES = 500
+# Sites loaded at once in a search. Each one takes several requests to Open-Meteo.
+MAX_SITES_AT_ONCE = 5
 COMPASS = (
     "north", "north-northeast", "northeast", "east-northeast",
     "east", "east-southeast", "southeast", "south-southeast",
@@ -623,6 +627,21 @@ def find_site(key: str | None) -> Site:
     return site
 
 
+def distance_miles(site: Site, latitude: float, longitude: float) -> float:
+    """Measure how far a site is from a point, in a straight line.
+
+    :param site: Site to measure to.
+    :param latitude: Latitude of the point in degrees.
+    :param longitude: Longitude of the point in degrees.
+    :return: Distance in miles.
+    """
+    lat1, lat2 = math.radians(latitude), math.radians(site.latitude)
+    half_lat = (lat2 - lat1) / 2
+    half_lon = math.radians(site.longitude - longitude) / 2
+    a = math.sin(half_lat) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(half_lon) ** 2
+    return 2 * EARTH_RADIUS_MILES * math.asin(math.sqrt(min(a, 1)))
+
+
 class Level(NamedTuple):
     """Wind at one height in a model's vertical profile.
 
@@ -826,8 +845,8 @@ class Outlook:
 
 
 @dataclass(frozen=True)
-class PastDay:
-    """One past day, kept brief so a long range stays readable.
+class BriefDay:
+    """One day, kept brief so a long list stays readable.
 
     :param date: Local date, YYYY-MM-DD.
     :param verdict: "flyable", "maybe", "not flyable" or "no data".
@@ -857,7 +876,52 @@ class History:
 
     summary: str
     site: str
-    days: list[PastDay]
+    days: list[BriefDay]
+    source: str = SOURCE
+
+
+@dataclass(frozen=True)
+class NearbySite:
+    """One site found by a search, with a brief outlook.
+
+    :param key: Site key to pass to the other tools.
+    :param name: Launch name.
+    :param distance_miles: Straight-line distance from the search point.
+    :param altitude_ft: Launch altitude above sea level in feet.
+    :param hour: Local hour (0-23) that days are judged on.
+    :param days: One entry per day, soonest first. Empty if there is no forecast.
+    :param stale: Whether any numbers are an old copy because the weather service is down.
+    :param problem: Why there is no forecast, if there isn't one.
+    :param info_url: The local club's page about the site.
+    :param notes: What a pilot should know that the verdict doesn't cover.
+    """
+
+    key: str
+    name: str
+    distance_miles: int
+    altitude_ft: int
+    hour: int
+    days: list[BriefDay]
+    stale: bool
+    problem: str | None
+    info_url: str
+    notes: str
+
+
+@dataclass(frozen=True)
+class Nearby:
+    """Every known site within some distance of a point.
+
+    :param summary: Plain sentences suitable for reading aloud.
+    :param sites: Sites found, nearest first.
+    :param freshness: How old the numbers are at the nearest site with a forecast, for its first
+        day. Sites judged at other hours can use a different model run.
+    :param source: Credit for the data.
+    """
+
+    summary: str
+    sites: list[NearbySite]
+    freshness: str = ""
     source: str = SOURCE
 
 
@@ -1468,6 +1532,64 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
     return " ".join(parts)
 
 
+def brief_day(outlook: DayOutlook) -> BriefDay:
+    """Shorten a day's outlook.
+
+    :param outlook: Outlook to shorten.
+    :return: The same verdict with each model's wind as a short phrase.
+    """
+    aloft = outlook.aloft_warning
+    return BriefDay(
+        outlook.date,
+        outlook.verdict,
+        {w.model: describe_model(w) if w.launch else w.problem for w in outlook.winds},
+        f"{describe_wind(aloft)} at {aloft.altitude_ft}" if aloft else None,
+        outlook.reasons,
+        best_launches(outlook),
+    )
+
+
+def summarize_nearby(sites: list[NearbySite], radius_miles: float, today: date) -> str:
+    """Write the spoken answer to a search.
+
+    :param sites: Sites found, nearest first; at least one.
+    :param radius_miles: Search radius.
+    :param today: Current local date.
+    :return: Plain sentences naming the possible sites for each day.
+    """
+    count = "1 site" if len(sites) == 1 else f"{len(sites)} sites"
+    parts = [f"{count} within {radius_miles:g} miles."]
+    for day in sorted({day.date for site in sites for day in site.days}):
+        names = {
+            verdict: [s.name for s in sites for d in s.days if (d.date, d.verdict) == (day, verdict)]
+            for verdict in ("flyable", "maybe")
+        }
+        phrases = [
+            f"{label} at {join_words(names[verdict])}"
+            for verdict, label in (("flyable", "flyable"), ("maybe", "a maybe"))
+            if names[verdict]
+        ]
+        if phrases:
+            when = date.fromisoformat(day)
+            name = {0: "Today", 1: "Tomorrow"}.get((when - today).days, when.strftime("%A"))
+            parts.append(f"{name}: {', '.join(phrases)}.")
+            windy = [
+                s.name
+                for s in sites
+                for d in s.days
+                if d.date == day and d.aloft_warning and d.verdict in ("flyable", "maybe")
+            ]
+            if windy:
+                parts.append(f"Strong wind aloft at {join_words(windy)}.")
+    if len(parts) == 1:
+        parts.append("None look flyable on the days the models reach.")
+    if missing := [site.name for site in sites if site.problem]:
+        parts.append(f"No forecast for {join_words(missing)}.")
+    if any(site.stale for site in sites):
+        parts.insert(0, "The weather service is down, so some of these numbers are an old copy.")
+    return " ".join(parts)
+
+
 def local_now(site: Site, now: datetime | None) -> datetime:
     """Get the current time at a launch.
 
@@ -1766,6 +1888,74 @@ class Forecaster:
             freshness=describe_freshness(first, snapshot.now, winds),
         )
 
+    async def nearby(
+        self,
+        latitude: float,
+        longitude: float,
+        radius_miles: float,
+        now: datetime | None = None,
+    ) -> Nearby:
+        """Answer "which sites near here may be flyable?".
+
+        :param latitude: Latitude to search around, in degrees.
+        :param longitude: Longitude to search around, in degrees.
+        :param radius_miles: How far to look, in a straight line.
+        :param now: Current time, overridable for tests.
+        :return: The sites found, nearest first, with a brief outlook for each.
+        """
+        # Written so that NaN fails too.
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            raise ForecastError("I need a latitude from -90 to 90 and a longitude from -180 to 180.")
+        if not 0 < radius_miles <= MAX_RADIUS_MILES:
+            raise ForecastError(f"I can search from 1 to {MAX_RADIUS_MILES} miles.")
+
+        ranked = sorted(
+            ((distance_miles(site, latitude, longitude), site) for site in SITES.values()),
+            key=lambda pair: pair[0],
+        )
+        found = [(miles, site) for miles, site in ranked if miles <= radius_miles]
+        if not found:
+            miles, site = ranked[0]
+            return Nearby(
+                f"I don't know any sites within {radius_miles:g} miles. The nearest is {site.name},"
+                f" {round(miles)} miles away.",
+                [],
+            )
+
+        slots = asyncio.Semaphore(MAX_SITES_AT_ONCE)
+
+        async def look(site: Site) -> Outlook | ForecastError:
+            async with slots:
+                try:
+                    return await self.outlook(site, now)
+                except ForecastError as error:
+                    # One site without a forecast mustn't hide the others.
+                    return error
+
+        results = await asyncio.gather(*(look(site) for _, site in found))
+        outlooks = [result for result in results if isinstance(result, Outlook)]
+        if not outlooks:
+            raise results[0]
+        sites = []
+        for (miles, site), result in zip(found, results):
+            days = result.days if isinstance(result, Outlook) else []
+            sites.append(
+                NearbySite(
+                    key=site.key,
+                    name=site.name,
+                    distance_miles=round(miles),
+                    altitude_ft=site.altitude_ft,
+                    hour=site.hour,
+                    days=[brief_day(day) for day in days],
+                    stale=any(wind.stale for day in days for wind in day.winds),
+                    problem=str(result) if isinstance(result, ForecastError) else None,
+                    info_url=site.info_url,
+                    notes=site.notes,
+                )
+            )
+        today = local_now(found[0][1], now).date()
+        return Nearby(summarize_nearby(sites, radius_miles, today), sites, outlooks[0].freshness)
+
     async def history(
         self, site: Site, start: str, end: str | None = None, now: datetime | None = None
     ) -> History:
@@ -1791,21 +1981,11 @@ class Forecaster:
         for offset in range((last - first).days + 1):
             day = first + timedelta(days=offset)
             winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
-            phrases = {
-                wind.model: describe_model(wind) if wind.launch else wind.problem for wind in winds
-            }
             if not any(wind.launch for wind in winds):
-                days.append(PastDay(day.isoformat(), "no data", phrases))
+                phrases = {wind.model: wind.problem for wind in winds}
+                days.append(BriefDay(day.isoformat(), "no data", phrases))
                 continue
-            outlook = judge_day(day, winds, site)
-            aloft = outlook.aloft_warning
-            warning = f"{describe_wind(aloft)} at {aloft.altitude_ft}" if aloft else None
-            days.append(
-                PastDay(
-                    outlook.date, outlook.verdict, phrases, warning, outlook.reasons,
-                    best_launches(outlook),
-                )
-            )
+            days.append(brief_day(judge_day(day, winds, site)))
 
         counts = Counter(day.verdict for day in days)
         verdicts = ("flyable", "maybe", "not flyable", "no data")

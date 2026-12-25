@@ -12,9 +12,9 @@ import httpx
 import pytest
 
 from forecast import (
-    LOOKOUT, MODELS, SITES, Arc, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, Wind, best_launches,
-    build_profile, choose_day, compass_name, describe_model, describe_overall, find_aloft_warning, find_run, find_site, in_arcs, interpolate,
-    judge_day, summarize_outlook,
+    LOOKOUT, MODELS, SITES, Arc, BriefDay, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, NearbySite, Wind, best_launches,
+    build_profile, choose_day, compass_name, describe_model, describe_overall, distance_miles, find_aloft_warning, find_run, find_site, in_arcs, interpolate,
+    judge_day, summarize_nearby, summarize_outlook,
 )
 
 DENVER = ZoneInfo("America/Denver")
@@ -823,3 +823,105 @@ def test_slow_site_does_not_hold_up_another():
         return finished
 
     assert asyncio.run(ask()) == ["boulder", "lookout-golden"]
+
+
+GOLDEN = (39.7555, -105.2211)
+
+
+def test_distance():
+    # One degree of latitude is about 69 miles.
+    assert distance_miles(LOOKOUT, LOOKOUT.latitude + 1, LOOKOUT.longitude) == pytest.approx(69.1, abs=0.1)
+    assert distance_miles(LOOKOUT, LOOKOUT.latitude, LOOKOUT.longitude) == 0
+
+
+def test_nearby_sorts_by_distance_and_matches_the_full_outlook():
+    async def ask():
+        forecaster = make_forecaster()
+        nearby = await forecaster.nearby(*GOLDEN, 25, now=MORNING)
+        return nearby, await forecaster.outlook(LOOKOUT, now=MORNING)
+
+    nearby, outlook = asyncio.run(ask())
+    assert [(site.key, site.distance_miles) for site in nearby.sites] == [
+        ("lookout-golden", 1), ("boulder", 21)
+    ]
+    assert [(day.date, day.verdict) for day in nearby.sites[0].days] == [
+        (day.date, day.verdict) for day in outlook.days
+    ]
+    assert nearby.summary.startswith("2 sites within 25 miles.")
+    assert nearby.freshness == outlook.freshness
+
+
+def test_nearby_with_no_sites_names_the_nearest():
+    calls = []
+    nearby = asyncio.run(make_forecaster(calls=calls).nearby(35.08, -106.65, 100, now=MORNING))
+    assert (nearby.sites, calls) == ([], [])
+    assert "within 100 miles. The nearest is Villa Grove, 2" in nearby.summary
+
+
+@pytest.mark.parametrize(
+    "place", [(91, 0, 50), (0, 181, 50), (*GOLDEN, 0), (*GOLDEN, 501), (float("nan"), 0, 50)]
+)
+def test_nearby_rejects_bad_searches(place):
+    with pytest.raises(ForecastError):
+        asyncio.run(make_forecaster().nearby(*place, now=MORNING))
+
+
+def test_nearby_survives_one_site_failing(monkeypatch):
+    forecaster = make_forecaster()
+    outlook = forecaster.outlook
+
+    async def flaky(site, now=None):
+        if site.key == "boulder":
+            raise ForecastError("Nothing here.")
+        return await outlook(site, now)
+
+    monkeypatch.setattr(forecaster, "outlook", flaky)
+    nearby = asyncio.run(forecaster.nearby(*GOLDEN, 25, now=MORNING))
+    lookout, boulder = nearby.sites
+    assert lookout.days and lookout.problem is None
+    assert (boulder.days, boulder.problem) == ([], "Nothing here.")
+    assert "No forecast for Boulder Wonderland." in nearby.summary
+
+
+def test_nearby_fails_when_everything_is_down():
+    with pytest.raises(ForecastError, match="isn't responding"):
+        asyncio.run(make_forecaster(down=MODELS.values()).nearby(*GOLDEN, 25, now=MORNING))
+
+
+def test_nearby_limits_how_many_sites_load_at_once(monkeypatch):
+    forecaster = make_forecaster()
+    outlook, running, most = forecaster.outlook, 0, 0
+
+    async def counted(site, now=None):
+        nonlocal running, most
+        running += 1
+        most = max(most, running)
+        await asyncio.sleep(0.01)
+        running -= 1
+        return await outlook(site, now)
+
+    monkeypatch.setattr(forecaster, "outlook", counted)
+    nearby = asyncio.run(forecaster.nearby(*GOLDEN, 500, now=MORNING))
+    assert (len(nearby.sites), most) == (len(SITES), 5)
+
+
+def test_nearby_wording():
+    def site(name, *verdicts, stale=False):
+        days = [BriefDay(f"2026-12-{23 + i}", verdict, {}) for i, verdict in enumerate(verdicts)]
+        return NearbySite(name, name, 1, 6000, 12, days, stale, None, "", "")
+
+    sites = [site("A", "flyable", "maybe"), site("B", "flyable", "not flyable")]
+    assert summarize_nearby(sites, 50, MORNING.date()) == (
+        "2 sites within 50 miles. Today: flyable at A and B. Tomorrow: a maybe at A."
+    )
+    assert summarize_nearby([site("A", "not flyable", stale=True)], 7.5, MORNING.date()) == (
+        "The weather service is down, so some of these numbers are an old copy."
+        " 1 site within 7.5 miles. None look flyable on the days the models reach."
+    )
+    windy = site("A", "maybe", "not flyable")
+    windy = dataclasses.replace(
+        windy, days=[dataclasses.replace(day, aloft_warning="west 30 at 12000") for day in windy.days]
+    )
+    assert summarize_nearby([windy], 50, MORNING.date()) == (
+        "1 site within 50 miles. Today: a maybe at A. Strong wind aloft at A."
+    )

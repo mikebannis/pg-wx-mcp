@@ -27,8 +27,8 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from forecast import (
-    GUSTY_SPREAD_MPH, SITES, Arc, Forecaster, ForecastError, History, Launch, Outlook, Site,
-    WindReport, find_site,
+    GUSTY_SPREAD_MPH, SITES, Arc, Forecaster, ForecastError, History, Launch, Nearby, Outlook,
+    Site, WindReport, find_site,
 )
 
 PREFIX = "/pg-wx-mcp"
@@ -41,10 +41,11 @@ forecaster = Forecaster()
 # it to the model, so rules that matter most are repeated in tool descriptions and errors.
 INSTRUCTIONS = f"""Wind forecasts for paragliding launches, from the HRRR and RRFS weather models.
 
-Sites: {", ".join(f"{site.key} ({site.name})" for site in SITES.values())}.
+Sites: {", ".join(SITES)}.
 
 Choosing a tool:
 - Upcoming days: get_flyable_days. It covers every day the models reach, so call it once per site.
+- Sites near a place, with their coming days: find_sites_nearby. Prefer it to checking many sites.
 - One day in detail: get_launch_wind.
 - Past days: get_past_days. Ask for a range in one call, not one call per day.
 - A site's limits, launches, notes and club page: list_sites.
@@ -199,6 +200,32 @@ async def get_flyable_days(site: str) -> Outlook:
     """
     try:
         return await forecaster.outlook(find_site(site))
+    except ForecastError as error:
+        raise ToolError(str(error)) from error
+
+
+@mcp.tool()
+async def find_sites_nearby(
+    latitude: float, longitude: float, radius_miles: float = 50
+) -> Nearby:
+    """Find the paragliding sites near a place and which coming days may be flyable at each.
+
+    Use this for questions such as "what's flyable within 50 miles of Boulder?". Work out the
+    place's coordinates yourself. Distances are straight lines, so for a drive time, guess about 40
+    miles per hour of driving in the mountains and say it is a guess.
+
+    It only knows the sites in list_sites. Verdicts follow the same rules as get_flyable_days,
+    which has the full detail for one site. They don't cover gusts or wind aloft, so mention strong
+    gusts and any `aloft_warning`, and pass on a site's `notes` when they matter.
+
+    :param latitude: Latitude to search around, in degrees.
+    :param longitude: Longitude to search around, in degrees. Negative in the US.
+    :param radius_miles: How far to look, up to 500 miles.
+    :return: Sites nearest first, each with a brief verdict per day, plus a plain-language summary.
+        Tell the user the `freshness`: how old the numbers are and when newer ones are expected.
+    """
+    try:
+        return await forecaster.nearby(latitude, longitude, radius_miles)
     except ForecastError as error:
         raise ToolError(str(error)) from error
 
