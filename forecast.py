@@ -169,6 +169,7 @@ class Site:
 
 # Limits follow each site's page at rmhpa.org, using the paraglider speeds. "Ideal" there is good
 # here, and "okay" is maybe. Where a page names compass points, each covers its 45 degree sector.
+# Altitudes a page leaves out are the USGS ground elevation at its launch coordinates.
 ANY_DIRECTION = (Arc(0, 360),)
 # Along the Front Range, west wind comes over the mountains behind launch and can rotor.
 FRONT_RANGE_LEE = (Arc(203, 337),)
@@ -296,14 +297,14 @@ COPPER = Site(
     latitude=39.4734,
     longitude=-106.1574,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=12210,
     hour=12,
     launches=(
         # The page gives no wind directions, only that launch faces west, so nothing beats a maybe.
         Launch("Hallelujah Ridge", (), (Arc(248, 292),)),
     ),
     max_mph=12,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(12210),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/copper-mountain",
@@ -318,7 +319,7 @@ GLENWOOD_LOOKOUT = Site(
     latitude=39.5428,
     longitude=-107.3003,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=7920,
     hour=16,
     launches=(
         Launch("North", (Arc(250, 285),), (Arc(240, 285),)),
@@ -326,7 +327,7 @@ GLENWOOD_LOOKOUT = Site(
         Launch("South", (Arc(180, 230),), (Arc(120, 270),)),
     ),
     max_mph=15,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(7920),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/glenwood---lookout-mtn",
@@ -361,7 +362,7 @@ BELLYACHE = Site(
     latitude=39.6600,
     longitude=-106.6576,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=8680,
     hour=9,
     launches=(
         # The page says launch works from southeast through north to north-northwest, but calls
@@ -369,7 +370,7 @@ BELLYACHE = Site(
         Launch("Main", (Arc(338, 157),), (Arc(326, 337),)),
     ),
     max_mph=15,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(8680),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/bellyache",
@@ -384,13 +385,13 @@ PEAK_6 = Site(
     latitude=39.4957,
     longitude=-106.1120,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=12380,
     hour=9,
     launches=(
         Launch("Main", (Arc(240, 300),), (Arc(250, 310),)),
     ),
     max_mph=10,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(12380),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/peak-6",
@@ -404,13 +405,13 @@ GLENWOOD_RED = Site(
     latitude=39.5331,
     longitude=-107.3417,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=7460,
     hour=9,
     launches=(
         Launch("Main", (Arc(60, 120),), (Arc(30, 130),)),
     ),
     max_mph=10,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(7460),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/glenwood---red-mtn",
@@ -450,14 +451,14 @@ MT_VICTORIA = Site(
     latitude=39.5543,
     longitude=-106.1152,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=11640,
     hour=9,
     launches=(
         Launch("East", (Arc(15, 60),), (Arc(10, 75),)),
         Launch("West", (Arc(225, 250),), (Arc(200, 260),), experts_only=True),
     ),
     max_mph=10,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(11640),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/mt.-victoria",
@@ -472,13 +473,13 @@ STOVEPIPE = Site(
     latitude=39.3933,
     longitude=-108.7727,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=6550,
     hour=16,
     launches=(
         Launch("Main", (Arc(170, 220),), (Arc(140, 240),)),
     ),
     max_mph=17,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(6550),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/stovepipe",
@@ -516,14 +517,14 @@ THE_DUCK = Site(
     latitude=39.5859,
     longitude=-106.0410,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=9680,
     hour=15,
     launches=(
         # The page gives 270 as ideal. It covers its 45 degree sector here.
         Launch("Main", (Arc(248, 292),), (Arc(230, 300),)),
     ),
     max_mph=15,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(9680),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/the-duck",
@@ -538,13 +539,13 @@ DOUGLAS_PASS = Site(
     latitude=39.5989,
     longitude=-108.7963,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=8800,
     hour=15,
     launches=(
         Launch("Main", (Arc(180, 270),), (Arc(160, 280),)),
     ),
     max_mph=15,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(8800),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/douglas-pass",
@@ -559,13 +560,13 @@ OTTOS_RIDGE = Site(
     latitude=39.2777,
     longitude=-108.9943,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=5050,
     hour=9,
     launches=(
         Launch("Main", (Arc(40, 120),), (Arc(20, 140),)),
     ),
     max_mph=15,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(5050),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/otto's-ridge",
@@ -580,7 +581,7 @@ ASPEN = Site(
     latitude=39.1642,
     longitude=-106.8273,
     timezone="America/Denver",
-    altitude_ft=0,  # TODO: look up
+    altitude_ft=10570,
     hour=12,
     launches=(
         # The page gives no wind directions, only which way each launch faces.
@@ -588,7 +589,7 @@ ASPEN = Site(
         Launch("Ruthie's", (), (Arc(248, 292),)),
     ),
     max_mph=12,
-    aloft_altitudes_ft=up_to_18k(0),
+    aloft_altitudes_ft=up_to_18k(10570),
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/aspen",
