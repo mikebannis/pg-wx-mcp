@@ -13,7 +13,7 @@ import pytest
 
 from forecast import (
     LOOKOUT, MODELS, SITES, Arc, BriefDay, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, NearbySite, Wind, best_launches,
-    build_profile, choose_day, compass_name, describe_model, describe_overall, distance_miles, find_aloft_warning, find_run, find_site, in_arcs, interpolate,
+    build_profile, choose_day, compass_name, describe_model, describe_overall, distance_miles, find_aloft_warning, find_run, find_site, find_windows, describe_model_day, in_arcs, interpolate,
     judge_day, summarize_nearby, summarize_outlook,
 )
 
@@ -27,6 +27,8 @@ FIXTURES = {
 # The saved responses predate gusts, so add a recognizable value for the hour the tests check.
 for _fixture in FIXTURES.values():
     _hourly = _fixture["hourly"]
+    # They predate sunrise too.
+    _fixture["daily"]["sunrise"] = [f"{day}T07:18" for day in _fixture["daily"]["time"]]
     # They also predate the highest levels, which the models can leave empty anyway.
     for _level in (550, 500, 450):
         for _name in ("wind_speed", "wind_direction", "geopotential_height"):
@@ -925,3 +927,87 @@ def test_nearby_wording():
     assert summarize_nearby([windy], 50, MORNING.date()) == (
         "1 site within 50 miles. Today: a maybe at A. Strong wind aloft at A."
     )
+
+
+def windows_for(*winds, site=LOOKOUT):
+    """Find the windows in a run of hours starting at 8 AM.
+
+    :param winds: One wind per hour as (degrees, mph), or None for a missing hour.
+    :param site: Site whose rules apply.
+    :return: The model's day.
+    """
+    hours = [
+        (f"{8 + i:02d}:00", model_wind(w, surface=w) if w else NO_DATA) for i, w in enumerate(winds)
+    ]
+    return find_windows("RRFS", hours, site)
+
+
+WEST, EAST, EDGE = (280, 8), (70, 6), (120, 6)
+
+
+def test_windows_normal_day():
+    day = windows_for(WEST, EDGE, EAST, EAST, WEST)
+    window, = day.windows
+    assert (window.start, window.end, window.ended_by) == ("09:00", "11:00", "west 8")
+    assert window.flyable_hours == ["10:00", "11:00"]
+    assert not day.interrupted
+    assert describe_model_day(day, "12:00") == "RRFS: on 9 AM to 11 AM, then west 8."
+
+
+def test_windows_flag_a_midday_switch():
+    day = windows_for(EAST, WEST, EAST, EAST)
+    assert [(w.start, w.end, w.ended_by) for w in day.windows] == [
+        ("08:00", "08:00", "west 8"), ("10:00", "11:00", None)
+    ]
+    assert day.interrupted
+    assert describe_model_day(day, "11:00") == (
+        "RRFS: on at 8 AM only, then west 8; on again 10 AM to 11 AM."
+        " It switches off partway through, which is a bad sign."
+    )
+
+
+def test_windows_too_strong_ends_a_window():
+    assert windows_for(EAST, (90, 25)).windows[0].ended_by == "east 25"
+
+
+def test_windows_missing_hours_are_not_a_switch():
+    day = windows_for(EAST, None, EAST, None)
+    assert len(day.windows) == 2 and not day.interrupted
+    assert describe_model_day(day, "11:00").endswith("Its forecast ends at 10 AM.")
+
+
+def test_windows_never_on_or_no_forecast():
+    assert describe_model_day(windows_for(WEST, WEST), "09:00") == "RRFS: never on."
+    assert describe_model_day(windows_for(None, None), "09:00") == "RRFS: no forecast."
+
+
+def test_timeline_covers_daylight_and_agrees_with_the_report():
+    async def ask():
+        calls = []
+        forecaster = make_forecaster(calls=calls)
+        outlook = await forecaster.outlook(LOOKOUT, now=MORNING)
+        before = len(calls)
+        timeline = await forecaster.timeline(LOOKOUT, "tomorrow", now=MORNING)
+        # Every hour is already downloaded, so this costs no more requests.
+        assert len(calls) == before
+        return outlook, timeline
+
+    outlook, timeline = asyncio.run(ask())
+    assert (timeline.sunrise, timeline.sunset) == ("07:18", "16:41")
+    assert [hour.time for hour in timeline.hours] == [f"{h:02d}:00" for h in range(8, 17)]
+    noon = next(hour for hour in timeline.hours if hour.time == "12:00")
+    assert noon.verdict == outlook.days[1].verdict
+    assert timeline.summary.startswith("Tomorrow at Lookout Mountain. H-triple-R:")
+
+
+def test_timeline_past_day():
+    timeline = asyncio.run(make_forecaster().timeline(LOOKOUT, "2026-12-23", now=MORNING + timedelta(days=9)))
+    assert timeline.date == "2026-12-23" and len(timeline.hours) == 9
+    assert timeline.freshness == ""
+
+
+def test_timeline_survives_one_model_down():
+    timeline = asyncio.run(
+        make_forecaster(down=["ncep_hrrr_conus"]).timeline(LOOKOUT, "tomorrow", now=MORNING)
+    )
+    assert "H-triple-R: no forecast. RRFS:" in timeline.summary

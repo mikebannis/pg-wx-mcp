@@ -27,7 +27,7 @@ from starlette.responses import JSONResponse, PlainTextResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from forecast import (
-    GUSTY_SPREAD_MPH, SITES, Arc, Forecaster, ForecastError, History, Launch, Nearby, Outlook,
+    GUSTY_SPREAD_MPH, SITES, Arc, DayTimeline, Forecaster, ForecastError, History, Launch, Nearby, Outlook,
     Site, WindReport, find_site,
 )
 
@@ -46,7 +46,8 @@ Sites: {", ".join(SITES)}.
 Choosing a tool:
 - Upcoming days: get_flyable_days. It covers every day the models reach, so call it once per site.
 - Sites near a place, with their coming days: find_sites_nearby. Prefer it to checking many sites.
-- One day in detail: get_launch_wind.
+- When a site turns on and off during a day: get_day_timeline.
+- One hour in detail, with winds aloft: get_launch_wind.
 - Past days: get_past_days. Ask for a range in one call, not one call per day.
 - A site's limits, launches, notes and club page: list_sites.
 
@@ -56,7 +57,7 @@ Past days come from a slow archive that refuses simultaneous requests:
   a minute before trying again.
 
 Answering:
-- Verdicts cover only wind direction and sustained speed at one hour of the day. They don't cover
+- Verdicts cover only wind direction and sustained speed, at one hour except in get_day_timeline. They don't cover
   gusts, thermals, storms or clouds, so mention strong gusts and any aloft_warning.
 - Name the launch when only some suit the day, and say when one is for experts only.
 - Say how old the forecast is and when a newer run is expected, from `freshness`. If any model is
@@ -200,6 +201,32 @@ async def get_flyable_days(site: str) -> Outlook:
     """
     try:
         return await forecaster.outlook(find_site(site))
+    except ForecastError as error:
+        raise ToolError(str(error)) from error
+
+
+@mcp.tool()
+async def get_day_timeline(site: str, date: str | None = None) -> DayTimeline:
+    """Show how one day develops at a launch, hour by hour from sunrise to sunset.
+
+    Use this for "when does it turn on?", "when does it blow out?" or "how long is the window?".
+    Lookout, for example, usually turns east in the morning and west in the afternoon. For each
+    model, `windows` lists the stretches that are flyable or maybe, and `ended_by` is the wind that
+    ended each one. `interrupted` means the wind turned bad and then good again. Point that out,
+    because it is a bad sign even if both stretches look good.
+
+    Each model is judged on its own, so say when they disagree about the times. Values are hourly,
+    so a time can be off by an hour, and a short switch between hours won't show. Gusts and wind
+    aloft don't change verdicts, so mention strong gusts and any `aloft_warning`.
+
+    :param site: Site key from list_sites, such as "lookout-golden".
+    :param date: YYYY-MM-DD, "yesterday", "today" or "tomorrow". Omit for today, or tomorrow after
+        sunset. Past dates show what the models said, not what was measured.
+    :return: Each model's windows, every hour's winds, and a plain-language summary. Tell the user
+        the `freshness`: how old the numbers are and when newer ones are expected.
+    """
+    try:
+        return await forecaster.timeline(find_site(site), date)
     except ForecastError as error:
         raise ToolError(str(error)) from error
 
