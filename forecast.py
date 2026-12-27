@@ -926,6 +926,85 @@ class Nearby:
 
 
 @dataclass(frozen=True)
+class HourOutlook:
+    """One hour of a day, kept brief.
+
+    :param time: Local time, HH:MM.
+    :param verdict: The verdict with every model combined, or "no data".
+    :param model_verdicts: Each model's own verdict, or "no data".
+    :param winds: Short phrase per model name.
+    :param best_launches: Launches behind a flyable or maybe verdict.
+    :param aloft_warning: Lowest wind above launch that meets the site's warning rule, if any.
+    """
+
+    time: str
+    verdict: str
+    model_verdicts: dict[str, str]
+    winds: dict[str, str]
+    best_launches: list[str]
+    aloft_warning: str | None = None
+
+
+@dataclass(frozen=True)
+class Window:
+    """A run of hours that one model calls flyable or maybe.
+
+    :param start: First such hour, HH:MM local.
+    :param end: Last such hour, HH:MM local.
+    :param flyable_hours: Hours in the window that are flyable, not just maybe.
+    :param ended_by: The wind in the next hour that ended it, such as "west 8". None if it lasts to
+        the end of the day or of the model's forecast.
+    """
+
+    start: str
+    end: str
+    flyable_hours: list[str]
+    ended_by: str | None = None
+
+
+@dataclass(frozen=True)
+class ModelDay:
+    """When one model says a site turns on and off.
+
+    :param model: Model name.
+    :param windows: Usable stretches, earliest first.
+    :param interrupted: Whether the wind turned bad and then good again, which is a bad sign.
+    :param last_hour: Last hour the model covers, HH:MM local, or None if it covers none.
+    """
+
+    model: str
+    windows: list[Window]
+    interrupted: bool
+    last_hour: str | None
+
+
+@dataclass(frozen=True)
+class DayTimeline:
+    """How one day develops from sunrise to sunset.
+
+    :param summary: Plain sentences suitable for reading aloud.
+    :param site: Launch name.
+    :param date: Local date, YYYY-MM-DD.
+    :param sunrise: Local time, HH:MM.
+    :param sunset: Local time, HH:MM.
+    :param models: When each model turns on and off.
+    :param hours: Every whole hour from sunrise to sunset.
+    :param freshness: How old each model's numbers are and when newer ones are expected.
+    :param source: Credit for the data.
+    """
+
+    summary: str
+    site: str
+    date: str
+    sunrise: str
+    sunset: str
+    models: list[ModelDay]
+    hours: list[HourOutlook]
+    freshness: str = ""
+    source: str = SOURCE
+
+
+@dataclass(frozen=True)
 class Snapshot:
     """Everything needed to answer a question right now.
 
@@ -1590,6 +1669,122 @@ def summarize_nearby(sites: list[NearbySite], radius_miles: float, today: date) 
     return " ".join(parts)
 
 
+def find_sun(fetched: list[ModelData | None], day: date) -> tuple[datetime, datetime]:
+    """Look up a day's sunrise and sunset.
+
+    :param fetched: Data per model.
+    :param day: Local day.
+    :return: Local sunrise and sunset, without a timezone.
+    """
+    for data in fetched:
+        daily = data.forecast.get("daily", {}) if data else {}
+        if day.isoformat() in daily.get("time", []):
+            index = daily["time"].index(day.isoformat())
+            times = daily["sunrise"][index], daily["sunset"][index]
+            if all(times):
+                return datetime.fromisoformat(times[0]), datetime.fromisoformat(times[1])
+    raise ForecastError("The models have no forecast for that day yet.")
+
+
+def describe_bad_wind(wind: ModelWind, site: Site) -> str:
+    """Name the wind that rules an hour out at every launch.
+
+    :param wind: One model's wind for an hour that isn't flyable.
+    :param site: Site whose rules apply.
+    :return: Phrase such as "west 8", or "west 8 at 6800" when only the wind at launch is bad.
+    """
+    if wind.surface and all(
+        judge_wind(wind.surface, site, launch) == "not flyable" for launch in site.launches
+    ):
+        return describe_wind(wind.surface)
+    return f"{describe_wind(wind.launch)} at {wind.launch.altitude_ft}"
+
+
+def find_windows(model: str, hours: list[tuple[str, ModelWind]], site: Site) -> ModelDay:
+    """Find when one model says a site turns on and off.
+
+    :param model: Model name.
+    :param hours: Local time and that model's wind, in order.
+    :param site: Site whose rules apply.
+    :return: The usable stretches.
+    """
+    windows: list[Window] = []
+    open_window = False
+    interrupted = False
+    last_hour = None
+    for time_text, wind in hours:
+        if wind.launch is None:
+            # A missing hour isn't a change of wind, so it ends a window without a reason.
+            open_window = False
+            continue
+        last_hour = time_text
+        verdict = best_verdict(wind, site)
+        if verdict == "not flyable":
+            if open_window:
+                windows[-1] = replace(windows[-1], ended_by=describe_bad_wind(wind, site))
+            open_window = False
+            continue
+        good = [time_text] if verdict == "flyable" else []
+        if open_window:
+            last = windows[-1]
+            windows[-1] = replace(last, end=time_text, flyable_hours=last.flyable_hours + good)
+        else:
+            interrupted = interrupted or bool(windows and windows[-1].ended_by)
+            windows.append(Window(time_text, time_text, good))
+            open_window = True
+    return ModelDay(model, windows, interrupted, last_hour)
+
+
+def best_verdict(wind: ModelWind, site: Site) -> str:
+    """Rate one model's hour by its best launch.
+
+    :param wind: A model that has a forecast.
+    :param site: Site whose rules apply.
+    :return: "flyable", "maybe" or "not flyable".
+    """
+    verdicts = [judge_launch([wind], site, launch).verdict for launch in site.launches]
+    return min(verdicts, key=VERDICTS.index)
+
+
+def say_time(time_text: str) -> str:
+    """Turn a whole hour into speech.
+
+    :param time_text: HH:MM.
+    :return: Text such as "9 AM" or "noon".
+    """
+    hour = int(time_text[:2])
+    return "noon" if hour == 12 else f"{hour % 12 or 12} {'AM' if hour < 12 else 'PM'}"
+
+
+def describe_model_day(day: ModelDay, final_hour: str) -> str:
+    """Phrase when one model says a site turns on and off.
+
+    :param day: One model's day.
+    :param final_hour: Last hour of the day, HH:MM.
+    :return: One or two sentences.
+    """
+    name = SPOKEN_NAMES.get(day.model, day.model)
+    if day.last_hour is None:
+        return f"{name}: no forecast."
+    if not day.windows:
+        return f"{name}: never on."
+    phrases = []
+    for window in day.windows:
+        span = f"{say_time(window.start)} to {say_time(window.end)}"
+        phrase = f"at {say_time(window.start)} only" if window.start == window.end else span
+        if window.flyable_hours == []:
+            phrase += ", only a maybe"
+        if window.ended_by:
+            phrase += f", then {window.ended_by}"
+        phrases.append(phrase)
+    text = f"{name}: on {'; on again '.join(phrases)}."
+    if day.interrupted:
+        text += " It switches off partway through, which is a bad sign."
+    if day.last_hour < final_hour:
+        text += f" Its forecast ends at {say_time(day.last_hour)}."
+    return text
+
+
 def local_now(site: Site, now: datetime | None) -> datetime:
     """Get the current time at a launch.
 
@@ -1767,7 +1962,7 @@ class Forecaster:
             "timezone": site.timezone,
             "models": model_id,
             "hourly": ",".join(variables),
-            "daily": "sunset",
+            "daily": "sunrise,sunset",
             "wind_speed_unit": "mph",
             # The default picks a cell of similar elevation, which can be miles from launch.
             "cell_selection": "nearest",
@@ -1886,6 +2081,70 @@ class Forecaster:
             site=site.name,
             days=days,
             freshness=describe_freshness(first, snapshot.now, winds),
+        )
+
+    async def timeline(
+        self, site: Site, requested_day: str | None = None, now: datetime | None = None
+    ) -> DayTimeline:
+        """Answer "when does it turn on, and when does it blow out?" for one day.
+
+        :param site: Launch and altitude of interest.
+        :param requested_day: Anything `parse_day` accepts, or None for the default.
+        :param now: Current time, overridable for tests.
+        :return: Each model's usable stretches, plus every hour from sunrise to sunset.
+        """
+        now = local_now(site, now)
+        day = parse_day(requested_day, now.date()) if (requested_day or "").strip() else None
+        past = day is not None and day < now.date()
+        if past:
+            fetched = await self._past(site, day, day)
+        else:
+            snapshot = await self._snapshot(site, now)
+            day = choose_day(requested_day, now, snapshot.sunset)
+            fetched = snapshot.fetched
+        sunrise, sunset = find_sun(fetched, day)
+        first = sunrise.hour + (sunrise.minute > 0)
+
+        hours, by_model = [], {name: [] for name in MODELS}
+        for hour in range(first, sunset.hour + 1):
+            time_text = f"{hour:02d}:00"
+            # Everything that reads or judges a wind goes by the site's hour.
+            at_hour = replace(site, hour=hour)
+            winds = [read_wind(name, data, at_hour, day) for name, data in zip(MODELS, fetched)]
+            for wind in winds:
+                by_model[wind.model].append((time_text, wind))
+            covered = any(wind.launch for wind in winds)
+            brief = brief_day(judge_day(day, winds, site)) if covered else None
+            hours.append(
+                HourOutlook(
+                    time_text,
+                    brief.verdict if brief else "no data",
+                    {w.model: best_verdict(w, site) if w.launch else "no data" for w in winds},
+                    {w.model: describe_model(w) if w.launch else w.problem for w in winds},
+                    brief.best_launches if brief else [],
+                    brief.aloft_warning if brief else None,
+                )
+            )
+        if all(hour.verdict == "no data" for hour in hours):
+            raise ForecastError("The models have no forecast for that day.")
+
+        models = [find_windows(name, entries, site) for name, entries in by_model.items()]
+        when = {0: "Today", 1: "Tomorrow", -1: "Yesterday"}.get(
+            (day - now.date()).days, f"{day:%A, %B %-d}"
+        )
+        phrases = [describe_model_day(model, hours[-1].time) for model in models]
+        summary = f"{when} at {site.name}. {' '.join(phrases)}"
+        # Freshness describes one hour, so use the site's usual one.
+        winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
+        return DayTimeline(
+            summary=warn_if_stale(summary, winds),
+            site=site.name,
+            date=day.isoformat(),
+            sunrise=f"{sunrise:%H:%M}",
+            sunset=f"{sunset:%H:%M}",
+            models=models,
+            hours=hours,
+            freshness="" if past else describe_freshness(day, now, winds),
         )
 
     async def nearby(
