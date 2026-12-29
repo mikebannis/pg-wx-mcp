@@ -1,6 +1,6 @@
 # pg-wx-mcp
 
-Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers the 19 Colorado sites that [RMHPA](https://www.rmhpa.org/flying-sites) has pages for and doesn't mark closed, each judged on the wind at the hour that suits it, such as noon or 9 AM. `list_sites` gives their keys, hours and limits, and `find_sites_nearby` finds the ones within a distance of a place, with a brief outlook for each. `get_day_timeline` goes hour by hour from sunrise to sunset and says when each model has a site turning on and off.
+Says which coming days may be flyable at a paragliding launch, using wind from the HRRR and RRFS models. It answers over MCP for Claude and over plain HTTP for Siri. It covers the 19 Colorado sites that [RMHPA](https://www.rmhpa.org/flying-sites) has pages for and doesn't mark closed, each judged on every hour from sunrise to sunset. `list_sites` gives their keys and limits, and `find_sites_nearby` finds the ones within a distance of a place, with a brief outlook for each. `get_day_timeline` goes hour by hour from sunrise to sunset and says when each model has a site turning on and off.
 
 Data comes from [Open-Meteo](https://open-meteo.com/), whose free tier is for non-commercial use.
 
@@ -20,7 +20,7 @@ curl 'http://localhost:8787/pg-wx-mcp/flyable?site=lookout-golden'
 - `date`: `yesterday`, `today`, `tomorrow` or `YYYY-MM-DD`, to detail one day instead of listing the flyable ones.
 - `format=json`: full detail, including exact degrees, winds aloft and model run times.
 
-HRRR reaches about two days out and RRFS about three. When a model stops partway through a day, before the hour the site is judged on, the reply says how far it reaches.
+HRRR reaches about two days out and RRFS about three. When a model stops partway through a day, the reply says when it ends, and later hours are judged on the other model alone.
 
 Forecasts are saved for 30 minutes and shared by everyone. If Open-Meteo is down, the last copy is used for up to 3 hours, and the reply starts by saying how old it is. JSON and MCP replies also have `freshness`, which says when each model's run started and when a newer one is expected. HRRR runs every hour, but only every sixth run reaches past 18 hours, so tomorrow's numbers are often from an older run than today's.
 
@@ -32,9 +32,11 @@ Over MCP, the server also sends assistants guidance on which tool to use and how
 
 ## How days are judged
 
+Every whole hour from sunrise to sunset is judged, leaving out today's past ones. They are grouped into morning (before 11 AM), midday, and a last period: afternoon from 2 PM when the sun sets before 6 PM, or evening from 4 PM when it sets later. Each period takes its best hour's verdict and says if only part of it is usable, and the day takes its best period's. A typical answer is "flyable in the morning and west in the afternoon". It doesn't judge how risky or abrupt a change of wind is. Winds aloft and reasons describe one of the day's best hours, the nearest to when the site is usually flown (`hour` in `list_sites`).
+
 Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmhpa.org/flying-sites) using the paraglider speeds. Each launch at a site has its own wind directions, and a day is as good as its best launch. At Lookout, for example, 50 degrees is flyable from North launch but only a maybe from South. Anything over the site's sustained limit, 15 mph at Lookout, rules out every launch. The worse of the surface and launch-altitude winds counts. A launch the club reserves for pilots very experienced there is never better than a maybe. The reply names the launches when only some of them suit the day. If one model rules a day out and the other doesn't, it's a maybe. Gusts are read out but not judged. The club gives no wind directions for Copper or Aspen, so wind that matches the way a launch faces there is only a maybe.
 
-Strong wind aloft adds a warning with the lowest altitude where it happens. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for the mountain and western sites, wind from any direction up to 18,000'. Villa Grove warns from 15 mph. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
+Strong wind aloft adds a warning with the lowest altitude where it happens in any of the day's best hours. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for the mountain and western sites, wind from any direction up to 18,000'. Villa Grove warns from 15 mph. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
 
 The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 15 mph limit". A wind from the wrong direction gets only that reason, such as "HRRR surface wind is strong west (270 degrees), the wrong direction", because no speed would make it work. The `list_sites` tool returns each site's limits.
 

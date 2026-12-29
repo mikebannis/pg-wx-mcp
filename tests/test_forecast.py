@@ -12,9 +12,9 @@ import httpx
 import pytest
 
 from forecast import (
-    LOOKOUT, MODELS, SITES, Arc, BriefDay, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, NearbySite, Wind, best_launches,
-    build_profile, choose_day, compass_name, describe_model, describe_overall, distance_miles, find_aloft_warning, find_run, find_site, find_windows, describe_model_day, in_arcs, interpolate,
-    judge_day, read_wind, summarize_nearby, summarize_outlook,
+    LOOKOUT, MODELS, SITES, Arc, BriefDay, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, NearbySite, Wind, best_launches, brief_day,
+    build_profile, choose_day, compass_name, describe_model, describe_overall, describe_periods, distance_miles, find_aloft_warning, find_run, find_site, find_windows, describe_model_day, in_arcs, interpolate,
+    judge_day, judge_whole_day, read_wind, split_day, summarize_nearby, summarize_outlook,
 )
 
 DENVER = ZoneInfo("America/Denver")
@@ -67,6 +67,12 @@ def past_fixture(model: str, start: str) -> dict:
     forecast["hourly"]["time"] = [
         (datetime.fromisoformat(t) + shift).isoformat(timespec="minutes") for t in times
     ]
+    daily = forecast["daily"]
+    daily["time"] = [str(date.fromisoformat(day) + shift) for day in daily["time"]]
+    for name in ("sunrise", "sunset"):
+        daily[name] = [
+            (datetime.fromisoformat(t) + shift).isoformat(timespec="minutes") for t in daily[name]
+        ]
     return forecast
 
 
@@ -162,7 +168,8 @@ def test_report_uses_both_models():
     ]
     assert report.valid_time == "2026-12-24T12:00:00-07:00"
     assert report.summary == (
-        "Tomorrow at noon: strong west, gusty."
+        "Tomorrow is not flyable: strong northwest in the morning and strong west at midday and in"
+        " the afternoon. Tomorrow at noon: strong west, gusty."
         " H-triple-R: surface southwest 5 gusting 25, 6800 northwest 28."
         " RRFS: surface west 18 gusting 25, 6800 west 31."
     )
@@ -171,7 +178,7 @@ def test_report_uses_both_models():
 def test_hour_beyond_one_models_range():
     report = asyncio.run(make_forecaster().report(LOOKOUT, "2026-12-25", now=MORNING))
     assert [wind.launch is not None for wind in report.winds] == [False, True]
-    assert "H-triple-R reaches 5 AM, short of the noon hour" in report.summary
+    assert "H-triple-R ends at 5 AM." in report.summary
     assert "Friday at noon" in report.summary
 
 
@@ -197,15 +204,14 @@ def cut_fixture(model: str, last: str, skip: str | None = None) -> ModelData:
 @pytest.mark.parametrize(
     ("last", "skip", "problem"),
     [
-        ("2026-12-24T11:00", None,
-         "reaches 11 AM, short of the noon hour this site is judged on"),
+        ("2026-12-24T11:00", None, "ends at 11 AM"),
         ("2026-12-23T23:00", None, "has no forecast for that time yet"),
         # A hole in the data isn't an early end.
         ("2026-12-24T15:00", "2026-12-24T12:00", "has no forecast for that time yet"),
         ("2026-12-24T12:00", None, None),
     ],
 )
-def test_partly_covered_day_says_how_far_the_model_reaches(last, skip, problem):
+def test_partly_covered_day_says_when_the_model_ends(last, skip, problem):
     data = cut_fixture("ncep_rrfs_conus", last, skip)
     assert read_wind("RRFS", data, LOOKOUT, date(2026, 12, 24)).problem == problem
 
@@ -348,7 +354,13 @@ def test_outlook_mentions_strong_wind_at_launch_altitude():
 
 def test_outlook_covers_days_until_rrfs_ends():
     outlook = asyncio.run(make_forecaster().outlook(LOOKOUT, now=MORNING))
-    assert [day.date for day in outlook.days] == ["2026-12-23", "2026-12-24", "2026-12-25"]
+    assert [day.date for day in outlook.days] == [
+        "2026-12-23", "2026-12-24", "2026-12-25", "2026-12-26"
+    ]
+    # RRFS stops at 11 AM on the last day, which still leaves a morning.
+    assert [period.verdict == "no data" for period in outlook.days[-1].periods] == [
+        False, False, True
+    ]
     after_sunset = asyncio.run(make_forecaster().outlook(LOOKOUT, now=SUNSET))
     assert after_sunset.days[0].date == "2026-12-24"
 
@@ -398,7 +410,7 @@ def test_past_day():
     calls = []
     forecaster = make_forecaster(calls=calls)
     report = asyncio.run(forecaster.report(LOOKOUT, "2026-06-15", now=MORNING))
-    assert report.summary.startswith("June 15 was not flyable. June 15 at noon: strong northwest")
+    assert report.summary.startswith("June 15 was not flyable: northwest in the morning")
     assert (report.verdict, report.valid_time) == ("not flyable", "2026-06-15T12:00:00-06:00")
     assert all("historical" in url for url in calls)
 
@@ -426,11 +438,11 @@ def test_history_range():
     history = asyncio.run(
         make_forecaster().history(LOOKOUT, "2026-12-18", "2026-12-22", now=MORNING)
     )
-    # The saved data covers today through Friday (HRRR for two days), then nothing.
+    # The saved data covers three days (HRRR for two) and the next morning, then nothing.
     assert [day.verdict for day in history.days] == [
-        "not flyable", "not flyable", "maybe", "no data", "no data"
+        "maybe", "not flyable", "maybe", "not flyable", "no data"
     ]
-    assert history.summary == "2026-12-18 to 2026-12-22: 1 maybe, 2 not flyable, 2 no data."
+    assert history.summary == "2026-12-18 to 2026-12-22: 2 maybe, 2 not flyable, 1 no data."
     assert history.days[2].winds["HRRR"] == "has no data for that day"
 
 
@@ -1055,8 +1067,7 @@ def test_timeline_past_day():
 
 def test_timeline_hours_past_a_models_reach():
     timeline = asyncio.run(make_forecaster().timeline(LOOKOUT, "2026-12-25", now=MORNING))
-    # Only one hour is the judged one, so the others can't be described as short of it.
-    assert {hour.winds["HRRR"] for hour in timeline.hours} == {"has no forecast for that time yet"}
+    assert {hour.winds["HRRR"] for hour in timeline.hours} == {"ends at 5 AM"}
 
 
 def test_timeline_survives_one_model_down():
@@ -1064,3 +1075,128 @@ def test_timeline_survives_one_model_down():
         make_forecaster(down=["ncep_hrrr_conus"]).timeline(LOOKOUT, "tomorrow", now=MORNING)
     )
     assert "H-triple-R: no forecast. RRFS:" in timeline.summary
+
+
+def day_data(winds: dict[int, tuple], sunrise="06:30", sunset="16:42", gust=None) -> ModelData:
+    """Build a model's data for December 24 with the same wind at every height.
+
+    :param winds: (degrees, mph) for each hour covered.
+    :param sunrise: Local time, HH:MM.
+    :param sunset: Local time, HH:MM.
+    :param gust: Surface gust in mph at every hour, if any.
+    :return: The data.
+    """
+    forecast = copy.deepcopy(FIXTURES["ncep_rrfs_conus"])
+    hourly, blank = forecast["hourly"], (None, None)
+    for index, time_text in enumerate(hourly["time"]):
+        on_day = time_text.startswith("2026-12-24")
+        degrees, speed = winds.get(int(time_text[11:13]), blank) if on_day else blank
+        for name in hourly:
+            if name.startswith("wind_direction"):
+                hourly[name][index] = degrees
+            elif name.startswith("wind_speed"):
+                hourly[name][index] = speed
+            elif name == "wind_gusts_10m":
+                hourly[name][index] = gust if speed is not None else None
+    forecast["daily"] = {
+        "time": ["2026-12-24"],
+        "sunrise": [f"2026-12-24T{sunrise}"], "sunset": [f"2026-12-24T{sunset}"],
+    }
+    return ModelData(forecast, None)
+
+
+def whole_day(winds, now=MORNING, site=LOOKOUT, **options) -> DayOutlook:
+    """Judge December 24 with both models agreeing.
+
+    :param winds: As for `day_data`.
+    :param now: Current time.
+    :param site: Site to judge.
+    :param options: Passed to `day_data`.
+    :return: The day's outlook.
+    """
+    data = day_data(winds, **options)
+    return judge_whole_day(date(2026, 12, 24), [data, data], site, now)
+
+
+EASTERLY, WESTERLY = (75, 6), (270, 20)
+
+
+def test_good_morning_counts_even_when_midday_is_bad():
+    day = whole_day({hour: EASTERLY if hour < 11 else WESTERLY for hour in range(24)})
+    assert (day.verdict, day.hour) == ("flyable", "10:00")
+    assert [(p.name, p.start, p.end, p.verdict, p.summary) for p in day.periods] == [
+        ("morning", "07:00", "10:00", "flyable", "flyable"),
+        ("midday", "11:00", "13:00", "not flyable", "strong west"),
+        ("afternoon", "14:00", "16:00", "not flyable", "strong west"),
+    ]
+    assert summarize_outlook([day], MORNING, LOOKOUT) == (
+        "Tomorrow is flyable in the morning and strong west at midday and in the afternoon."
+        " Tomorrow at 10 AM is east 6."
+    )
+    brief = brief_day(day)
+    assert brief.when == "in the morning"
+    assert brief.periods == {
+        "morning": "flyable", "midday": "strong west", "afternoon": "strong west"
+    }
+
+
+@pytest.mark.parametrize(
+    ("winds", "expected"),
+    [
+        ({h: EASTERLY for h in range(24)}, "flyable all day"),
+        ({h: WESTERLY for h in range(24)}, "strong west all day"),
+        ({h: (270, 10) for h in range(24)}, "west all day"),
+        ({h: (75, 25) for h in range(24)}, "too windy from the east all day"),
+        ({h: EASTERLY if h in (8, 9) else WESTERLY for h in range(24)},
+         "flyable for part of the morning and strong west at midday and in the afternoon"),
+        ({h: EASTERLY for h in range(12)},
+         "flyable in the morning and for part of midday and no data in the afternoon"),
+    ],
+)
+def test_day_phrases(winds, expected):
+    assert describe_periods(whole_day(winds).periods) == expected
+
+
+def test_partial_period_lists_its_hours():
+    morning = whole_day({h: EASTERLY if h in (8, 9) else WESTERLY for h in range(24)}).periods[0]
+    assert (morning.summary, morning.usable_hours) == ("flyable 8 AM to 9 AM", ["08:00", "09:00"])
+    single = whole_day({h: EASTERLY if h == 9 else WESTERLY for h in range(24)}, gust=20).periods[0]
+    assert (single.summary, single.max_gust_mph) == ("flyable at 9 AM only, gusty", 20)
+
+
+def test_today_leaves_out_hours_that_have_passed():
+    winds = {hour: EASTERLY if hour < 11 else WESTERLY for hour in range(24)}
+    noon = datetime(2026, 12, 24, 12, 30, tzinfo=DENVER)
+    day = whole_day(winds, now=noon)
+    assert day.verdict == "not flyable"
+    assert [(p.name, p.start) for p in day.periods] == [("midday", "12:00"), ("afternoon", "14:00")]
+    assert describe_periods(day.periods) == "strong west for the rest of the day"
+
+
+def test_last_period_follows_the_sun():
+    hours = list(range(6, 21))
+    assert [name for name, _ in split_day(hours, 17)] == ["morning", "midday", "afternoon"]
+    late = split_day(hours, 20)
+    assert late[1:] == [("midday", [11, 12, 13, 14, 15]), ("evening", [16, 17, 18, 19, 20])]
+
+
+def test_later_hours_use_the_model_that_covers_them():
+    short = day_data({hour: EASTERLY for hour in range(12)})
+    long = day_data({hour: EASTERLY for hour in range(24)})
+    day = judge_whole_day(date(2026, 12, 24), [short, long], LOOKOUT, MORNING)
+    assert describe_periods(day.periods) == "flyable all day"
+    assert day.hour == "12:00" and day.winds[0].problem == "ends at 11 AM"
+
+
+def test_usual_hour_only_breaks_ties():
+    allday = {hour: EASTERLY for hour in range(24)}
+    assert whole_day(allday, site=dataclasses.replace(LOOKOUT, hour=9)).hour == "09:00"
+    assert whole_day(allday).hour == "12:00"
+
+
+def test_nearby_says_when():
+    day = brief_day(whole_day({hour: EASTERLY if hour < 11 else WESTERLY for hour in range(24)}))
+    site = NearbySite("a", "A", 1, 6000, 12, [day], False, None, "", "")
+    assert summarize_nearby([site], 50, MORNING.date()) == (
+        "1 site within 50 miles. Tomorrow: flyable at A in the morning."
+    )

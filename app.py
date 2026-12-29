@@ -44,11 +44,11 @@ INSTRUCTIONS = f"""Wind forecasts for paragliding launches, from the HRRR and RR
 Sites: {", ".join(SITES)}.
 
 Choosing a tool:
-- Upcoming days: get_flyable_days. It covers every day the models reach, so call it once per site.
+- Upcoming days: get_flyable_days. It covers every day there is, so call it once per site.
 - Sites near a place, with their coming days: find_sites_nearby. Prefer it to checking many sites.
 - When a site turns on and off during a day: get_day_timeline.
-- One hour in detail, with winds aloft: get_launch_wind.
-- Past days: get_past_days. Ask for a range in one call, not one call per day.
+- One day with winds aloft: get_launch_wind.
+- Past days: get_past_days. Ask for a range, not one call per day.
 - A site's limits, launches, notes and club page: list_sites.
 
 Past days come from a slow archive that refuses simultaneous requests:
@@ -57,8 +57,9 @@ Past days come from a slow archive that refuses simultaneous requests:
   a minute before trying again.
 
 Answering:
-- Verdicts cover only wind direction and sustained speed, at one hour except in get_day_timeline. They don't cover
-  gusts, thermals, storms or clouds, so mention strong gusts and any aloft_warning.
+- A day gets its best period's verdict, so say when: "flyable in the morning and west in the afternoon".
+- Verdicts cover only wind direction and sustained speed, so mention strong gusts and any
+  aloft_warning. Thermals and storms aren't covered.
 - If the direction is wrong, say just that, as in "light west" or "strong west". Don't cite the speed
   limit, which implies less wind would work.
 - Name the launch when only some suit the day, and say when one is for experts only.
@@ -99,14 +100,14 @@ class SiteLimits:
 
 @dataclass(frozen=True)
 class SiteInfo:
-    """Where a site is, when it is judged, and by what limits.
+    """Where a site is, when it is usually flown, and by what limits it is judged.
 
     :param key: Site key to pass to the other tools.
     :param name: Launch name.
     :param latitude: Launch latitude in degrees.
     :param longitude: Launch longitude in degrees.
     :param altitude_ft: Altitude above sea level that launch wind is reported at.
-    :param hour: Local hour (0-23) that days are judged on.
+    :param hour: Local hour (0-23) the site is usually flown. It never decides a verdict.
     :param timezone: IANA timezone of the launch.
     :param limits: The limits its verdicts use.
     :param info_url: The local club's page about the site.
@@ -129,7 +130,7 @@ def describe_site(site: Site) -> SiteInfo:
     """Collect what a client needs to know about a site.
 
     :param site: Site to describe.
-    :return: Its location, judging hour and limits.
+    :return: Its location, usual hour and limits.
     """
     return SiteInfo(
         key=site.key,
@@ -156,20 +157,22 @@ def describe_site(site: Site) -> SiteInfo:
 async def list_sites() -> list[SiteInfo]:
     """List every paragliding launch the other tools can forecast, and the limits each is judged by.
 
-    A day is as good as its best launch. Each model is judged on the worse of its surface and
-    launch-altitude winds. If one model rules a launch out and another doesn't, it is a maybe.
+    Every daylight hour is judged, and a day is as good as its best hour and launch. Each model is
+    judged on the worse of its surface and launch-altitude winds. If one model rules a launch out and another doesn't, it is a maybe.
     Gusts and wind aloft only add warnings. Pass on a site's `notes` when they matter, and point to its `info_url` for access and local rules.
 
-    :return: Each site's key, name, location, judging hour, limits, notes and club page.
+    :return: Each site's key, name, location, usual hour, limits, notes and club page.
     """
     return [describe_site(site) for site in SITES.values()]
 
 
 @mcp.tool()
 async def get_launch_wind(site: str, date: str | None = None) -> WindReport:
-    """Get one day's wind forecast for a paragliding launch, at the hour that site is judged on.
+    """Get one day's wind forecast for a paragliding launch, with winds aloft at one of its best hours.
 
-    Compares the HRRR and RRFS models. Each has surface wind and gust, wind at launch altitude, and
+    `periods` covers the morning, midday and afternoon or evening, and `verdict` is the best of them.
+    The rest describes the hour in `valid_time`: of the best ones, the nearest to when the site is
+    usually flown. For today, only the hours left count. Compares the HRRR and RRFS models. Each has surface wind and gust, wind at launch altitude, and
     winds aloft. Directions are where the wind blows from. "Surface" is 10 m above the model's
     smoothed ground, often hundreds of feet below launch (see its altitude_ft). None of these show
     thermals or upslope flow on launch.
@@ -190,12 +193,15 @@ async def get_launch_wind(site: str, date: str | None = None) -> WindReport:
 async def get_flyable_days(site: str) -> Outlook:
     """List which coming days may be flyable at a paragliding launch.
 
-    Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses the
+    Covers every day the HRRR and RRFS models reach, about three to four. Every daylight hour is
+    judged. `periods` has a verdict for the morning, midday and afternoon or evening, and the day
+    takes the best one. So say when a day is flyable and what the rest is like, as in "flyable in
+    the morning and west in the afternoon". Winds, `reasons` and `launches` describe one of the best
+    hours, given in `hour`. For today, only the hours left count. The verdict uses the
     site's own limits on wind direction and sustained speed, which list_sites returns, and `reasons`
     says which model, height and limit kept a day from being flyable. `launches` says which launch
     suits each day. When the direction is wrong, give only that as the reason, such as "strong
-    west", and not the speed limit. If a model stops before the judged hour, its `problem` says how
-    far it reaches; get_day_timeline has the hours it does cover. It does not judge gusts, storms or
+    west", and not the speed limit. It does not judge gusts, storms or
     clouds, so point out gusty days. `aloft_warning` is the lowest wind above launch that the site
     warns about, if any; it doesn't change the verdict.
 
@@ -246,7 +252,7 @@ async def find_sites_nearby(
     miles per hour of driving in the mountains and say it is a guess.
 
     It only knows the sites in list_sites. Verdicts follow the same rules as get_flyable_days,
-    which has the full detail for one site. They don't cover gusts or wind aloft, so mention strong
+    which has the full detail for one site. `when` and `periods` say which parts of the day. They don't cover gusts or wind aloft, so mention strong
     gusts and any `aloft_warning`, and pass on a site's `notes` when they matter.
 
     :param latitude: Latitude to search around, in degrees.
@@ -265,6 +271,7 @@ async def find_sites_nearby(
 async def get_past_days(site: str, start: str, end: str | None = None) -> History:
     """List which past days were flyable at a paragliding launch, by the site's own limits.
 
+    Every daylight hour is judged, and `periods` says how each part of the day looked.
     Uses archived model forecasts from shortly before each day, not measurements, so say so when
     it matters. HRRR goes back to March 2021 and RRFS to September 2026. For more detail on one
     day, use get_launch_wind.
