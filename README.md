@@ -20,7 +20,7 @@ curl 'http://localhost:8787/pg-wx-mcp/flyable?site=lookout-golden'
 - `date`: `yesterday`, `today`, `tomorrow` or `YYYY-MM-DD`, to detail one day instead of listing the flyable ones.
 - `format=json`: full detail, including exact degrees, winds aloft and model run times.
 
-HRRR reaches about two days out and RRFS about three.
+HRRR reaches about two days out and RRFS about three. When a model stops partway through a day, before the hour the site is judged on, the reply says how far it reaches.
 
 Forecasts are saved for 30 minutes and shared by everyone. If Open-Meteo is down, the last copy is used for up to 3 hours, and the reply starts by saying how old it is. JSON and MCP replies also have `freshness`, which says when each model's run started and when a newer one is expected. HRRR runs every hour, but only every sixth run reaches past 18 hours, so tomorrow's numbers are often from an older run than today's.
 
@@ -36,7 +36,7 @@ Each site has its own limits, taken from its page on [rmhpa.org](https://www.rmh
 
 Strong wind aloft adds a warning with the lowest altitude where it happens. For the Front Range sites that means SW, W or NW wind of 20 mph or more up to 14,000', and for the mountain and western sites, wind from any direction up to 18,000'. Villa Grove warns from 15 mph. It sounds like "but wind at 10k is west 21". It doesn't change the verdict.
 
-The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 15 mph limit". The `list_sites` tool returns each site's limits.
+The JSON and MCP replies give `reasons` for every day that isn't flyable, such as "HRRR surface wind is 24 mph, over the 15 mph limit". A wind from the wrong direction gets only that reason, such as "HRRR surface wind is strong west (270 degrees), the wrong direction", because no speed would make it work. The `list_sites` tool returns each site's limits.
 
 "Surface" is 10 m above the model's own ground. The models smooth the hill, so for Lookout that is roughly 6000' in HRRR and 6400' in RRFS, well below launch.
 
