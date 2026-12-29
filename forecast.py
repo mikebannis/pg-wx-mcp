@@ -40,6 +40,8 @@ PRESSURE_LEVELS_HPA = (
 SPOKEN_NAMES = {"HRRR": "H-triple-R"}
 SURFACE_HEIGHTS_M = (10, 80)
 GUSTY_SPREAD_MPH = 7
+# Wind under the first is light, and over the second is strong.
+MEDIUM_MPH = 7
 STRONG_MPH = 15
 # Best to worst.
 VERDICTS = ("flyable", "maybe", "not flyable")
@@ -1127,29 +1129,68 @@ def find_run(name: str, latest: ModelRun | None, target: datetime) -> RunTiming:
     )
 
 
-def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> ModelWind:
+def find_launch_level(data: ModelData, site: Site, day: date, hour: int) -> Level | None:
+    """Find a model's wind at launch altitude for one hour.
+
+    :param data: Fetched data.
+    :param site: Launch and altitude of interest.
+    :param day: Local day of interest.
+    :param hour: Local hour (0-23).
+    :return: The wind, or None if the model has no forecast for that hour.
+    """
+    target = f"{day.isoformat()}T{hour:02d}:00"
+    times = data.forecast["hourly"]["time"]
+    if target not in times:
+        return None
+    profile = build_profile(data.forecast, times.index(target))
+    return interpolate(profile, site.altitude_ft / FEET_PER_METER)
+
+
+def describe_gap(data: ModelData, site: Site, day: date, judged_hour: bool) -> str:
+    """Say why a model has nothing for an hour.
+
+    :param data: Fetched data that lacks that hour.
+    :param site: Launch, altitude and hour of interest.
+    :param day: Local day of interest.
+    :param judged_hour: Whether the hour is the one the site is judged on.
+    :return: Phrase that follows the model's name.
+    """
+    if data.archived:
+        return "has no data for that day"
+
+    def covers(hour: int) -> bool:
+        return find_launch_level(data, site, day, hour) is not None
+
+    last = next(filter(covers, reversed(range(24))), None) if judged_hour else None
+    # Hours on both sides mean a hole in the data, not a forecast that stops early.
+    if last is None or last > site.hour:
+        return "has no forecast for that time yet"
+    judged = say_time(f"{site.hour:02d}:00")
+    return f"reaches {say_time(f'{last:02d}:00')}, short of the {judged} hour this site is judged on"
+
+
+def read_wind(
+    name: str, data: ModelData | None, site: Site, day: date, judged_hour: bool = True
+) -> ModelWind:
     """Turn one model's raw data into an answer.
 
     :param name: Model name.
     :param data: Fetched data, or None if the fetch failed.
     :param site: Launch, altitude and hour of interest.
     :param day: Local day of interest.
+    :param judged_hour: Whether the site's hour is the one it is judged on, and not just one of many
+        in a timeline.
     :return: The model's winds, with `problem` set if there is no forecast.
     """
     if data is None:
         return ModelWind(name, problem="could not be reached")
 
-    problem = "has no data for that day" if data.archived else "has no forecast for that time yet"
-    no_forecast = ModelWind(name, problem=problem)
-    target = f"{day.isoformat()}T{site.hour:02d}:00"
-    hourly = data.forecast["hourly"]
-    if target not in hourly["time"]:
-        return no_forecast
-    index = hourly["time"].index(target)
-    profile = build_profile(data.forecast, index)
-    launch = interpolate(profile, site.altitude_ft / FEET_PER_METER)
+    launch = find_launch_level(data, site, day, site.hour)
     if launch is None:
-        return no_forecast
+        return ModelWind(name, problem=describe_gap(data, site, day, judged_hour))
+    hourly = data.forecast["hourly"]
+    index = hourly["time"].index(f"{day.isoformat()}T{site.hour:02d}:00")
+    profile = build_profile(data.forecast, index)
 
     # The 10 m level can be missing on its own, so check that the lowest level really is it.
     has_surface = profile[0].height_m == data.forecast["elevation"] + SURFACE_HEIGHTS_M[0]
@@ -1222,6 +1263,17 @@ def describe_wind(wind: Wind) -> str:
     return f"{compass_name(wind.direction_deg, points=8)} {wind.speed_mph}"
 
 
+def describe_strength(speed_mph: int) -> str:
+    """Put a wind speed into words.
+
+    :param speed_mph: Speed in mph.
+    :return: "light", "medium" or "strong".
+    """
+    if speed_mph < MEDIUM_MPH:
+        return "light"
+    return "medium" if speed_mph <= STRONG_MPH else "strong"
+
+
 def describe_overall(winds: list[ModelWind]) -> str | None:
     """Boil the models down to a phrase such as "strong northwest, gusty".
 
@@ -1239,8 +1291,7 @@ def describe_overall(winds: list[ModelWind]) -> str | None:
     if speed == 0:
         phrase = "calm"
     else:
-        strength = "light" if speed < 7 else "medium" if speed <= STRONG_MPH else "strong"
-        phrase = f"{strength} {compass_name(strongest.direction_deg, points=8)}"
+        phrase = f"{describe_strength(speed)} {compass_name(strongest.direction_deg, points=8)}"
     # Compare the gust with the surface wind, not the launch wind: both are at the same height,
     # so the gap shows gustiness rather than the change in wind with altitude.
     gusty = any(
@@ -1371,23 +1422,27 @@ def warn_if_stale(summary: str, winds: list[ModelWind]) -> str:
 def find_problems(wind: Wind, site: Site, launch: Launch) -> list[Problem]:
     """List each limit that a wind misses.
 
+    A wrong direction is the only problem listed for a wind that has one. Adding the speed limit
+    would suggest that a lighter wind from there could work.
+
     :param wind: Wind to check.
     :param site: Site whose speed limit applies.
     :param launch: Launch whose directions apply.
     :return: One entry per missed limit; empty if the wind is flyable.
     """
+    direction = f"{compass_name(wind.direction_deg, points=8)} ({wind.direction_deg} degrees)"
+    # A calm wind has no meaningful direction, so it can't rule a day out.
+    good = wind.speed_mph == 0 or in_arcs(wind.direction_deg, launch.good_directions)
+    if not good and not in_arcs(wind.direction_deg, launch.maybe_directions):
+        reason = f"is {describe_strength(wind.speed_mph)} {direction}, the wrong direction"
+        return [Problem("not flyable", reason)]
+
     problems = []
     if wind.speed_mph > site.max_mph:
         reason = f"is {wind.speed_mph} mph, over the {site.max_mph} mph limit"
         problems.append(Problem("not flyable", reason))
-    # A calm wind has no meaningful direction, so it can't rule a day out.
-    if wind.speed_mph > 0 and not in_arcs(wind.direction_deg, launch.good_directions):
-        direction = compass_name(wind.direction_deg, points=8)
-        described = f"is {direction} ({wind.direction_deg} degrees)"
-        if in_arcs(wind.direction_deg, launch.maybe_directions):
-            problems.append(Problem("maybe", f"{described}, which is only a maybe"))
-        else:
-            problems.append(Problem("not flyable", f"{described}, which is not flyable"))
+    if not good:
+        problems.append(Problem("maybe", f"is {direction}, which is only a maybe"))
     return problems
 
 
@@ -2110,7 +2165,10 @@ class Forecaster:
             time_text = f"{hour:02d}:00"
             # Everything that reads or judges a wind goes by the site's hour.
             at_hour = replace(site, hour=hour)
-            winds = [read_wind(name, data, at_hour, day) for name, data in zip(MODELS, fetched)]
+            winds = [
+                read_wind(name, data, at_hour, day, judged_hour=False)
+                for name, data in zip(MODELS, fetched)
+            ]
             for wind in winds:
                 by_model[wind.model].append((time_text, wind))
             covered = any(wind.launch for wind in winds)

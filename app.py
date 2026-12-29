@@ -59,9 +59,11 @@ Past days come from a slow archive that refuses simultaneous requests:
 Answering:
 - Verdicts cover only wind direction and sustained speed, at one hour except in get_day_timeline. They don't cover
   gusts, thermals, storms or clouds, so mention strong gusts and any aloft_warning.
+- If the direction is wrong, say just that, as in "light west" or "strong west". Don't cite the speed
+  limit, which implies less wind would work.
 - Name the launch when only some suit the day, and say when one is for experts only.
-- Say how old the forecast is and when a newer run is expected, from `freshness`. If any model is
-  marked stale, lead with that: the weather service is down and the numbers are an old copy.
+- Say how old the forecast is and when a newer run is due, from `freshness`. If a model is marked
+  stale, lead with that: the weather service is down and the numbers are an old copy.
 - Say when the models disagree. Past days are what the models said, not measurements.
 - Pass on a site's notes when they matter. This helps with planning and doesn't replace checking
   conditions at launch, so never tell someone it is safe to fly.
@@ -191,7 +193,9 @@ async def get_flyable_days(site: str) -> Outlook:
     Covers every day the HRRR and RRFS models reach, about three to four. The verdict uses the
     site's own limits on wind direction and sustained speed, which list_sites returns, and `reasons`
     says which model, height and limit kept a day from being flyable. `launches` says which launch
-    suits each day. It does not judge gusts, storms or
+    suits each day. When the direction is wrong, give only that as the reason, such as "strong
+    west", and not the speed limit. If a model stops before the judged hour, its `problem` says how
+    far it reaches; get_day_timeline has the hours it does cover. It does not judge gusts, storms or
     clouds, so point out gusty days. `aloft_warning` is the lowest wind above launch that the site
     warns about, if any; it doesn't change the verdict.
 

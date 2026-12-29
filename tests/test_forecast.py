@@ -14,7 +14,7 @@ import pytest
 from forecast import (
     LOOKOUT, MODELS, SITES, Arc, BriefDay, DayOutlook, Forecaster, ForecastError, Launch, Level, ModelData, ModelRun, ModelWind, NearbySite, Wind, best_launches,
     build_profile, choose_day, compass_name, describe_model, describe_overall, distance_miles, find_aloft_warning, find_run, find_site, find_windows, describe_model_day, in_arcs, interpolate,
-    judge_day, summarize_nearby, summarize_outlook,
+    judge_day, read_wind, summarize_nearby, summarize_outlook,
 )
 
 DENVER = ZoneInfo("America/Denver")
@@ -171,8 +171,43 @@ def test_report_uses_both_models():
 def test_hour_beyond_one_models_range():
     report = asyncio.run(make_forecaster().report(LOOKOUT, "2026-12-25", now=MORNING))
     assert [wind.launch is not None for wind in report.winds] == [False, True]
-    assert "H-triple-R has no forecast for that time yet." in report.summary
+    assert "H-triple-R reaches 5 AM, short of the noon hour" in report.summary
     assert "Friday at noon" in report.summary
+
+
+def cut_fixture(model: str, last: str, skip: str | None = None) -> ModelData:
+    """End a saved response early.
+
+    :param model: Open-Meteo model identifier.
+    :param last: Last hour that keeps its numbers, as YYYY-MM-DDTHH:MM.
+    :param skip: Another hour to blank out, if any.
+    :return: The shortened data.
+    """
+    forecast = copy.deepcopy(FIXTURES[model])
+    hourly = forecast["hourly"]
+    for index, time_text in enumerate(hourly["time"]):
+        if time_text > last or time_text == skip:
+            # Open-Meteo pads the hours past a model's reach with nulls.
+            for name in hourly:
+                if name != "time":
+                    hourly[name][index] = None
+    return ModelData(forecast, None)
+
+
+@pytest.mark.parametrize(
+    ("last", "skip", "problem"),
+    [
+        ("2026-12-24T11:00", None,
+         "reaches 11 AM, short of the noon hour this site is judged on"),
+        ("2026-12-23T23:00", None, "has no forecast for that time yet"),
+        # A hole in the data isn't an early end.
+        ("2026-12-24T15:00", "2026-12-24T12:00", "has no forecast for that time yet"),
+        ("2026-12-24T12:00", None, None),
+    ],
+)
+def test_partly_covered_day_says_how_far_the_model_reaches(last, skip, problem):
+    data = cut_fixture("ncep_rrfs_conus", last, skip)
+    assert read_wind("RRFS", data, LOOKOUT, date(2026, 12, 24)).problem == problem
 
 
 def test_one_model_down():
@@ -423,11 +458,23 @@ def test_reasons_name_the_model_height_and_limit():
     outlook = judge_day(date(2026, 12, 25), [BAD, GOOD], LOOKOUT)
     assert outlook.verdict == "maybe"
     assert outlook.reasons == [
-        "M surface wind is west (270 degrees), which is not flyable",
-        "M 6800 ft wind is 28 mph, over the 15 mph limit",
-        "M 6800 ft wind is west (290 degrees), which is not flyable",
+        "M surface wind is medium west (270 degrees), the wrong direction",
+        "M 6800 ft wind is strong west (290 degrees), the wrong direction",
         "Mid launch is only for pilots very experienced at this site",
     ]
+
+
+def test_speed_limit_is_only_a_reason_when_the_direction_could_work():
+    wrong = judge("lookout-golden", 270, speed=21)
+    assert wrong.verdict == "not flyable"
+    assert not any("limit" in reason for reason in wrong.reasons)
+    good = judge("lookout-golden", 75, speed=21)
+    assert good.verdict == "not flyable"
+    assert "M 6800 ft wind is 21 mph, over the 15 mph limit" in good.reasons
+    # Southeast is a maybe from South launch but wrong for North, so only South cites the speed.
+    mixed = {launch.name: launch.reasons for launch in judge("lookout-golden", 140, 21).launches}
+    assert "M 6800 ft wind is 21 mph, over the 15 mph limit" in mixed["South"]
+    assert not any("limit" in reason for reason in mixed["North"])
 
 
 def test_reasons_for_maybe_and_flyable_days():
@@ -435,7 +482,7 @@ def test_reasons_for_maybe_and_flyable_days():
     assert maybe.reasons == [
         "North launch: M 6800 ft wind is southeast (135 degrees), which is only a maybe",
         "South launch: M 6800 ft wind is southeast (135 degrees), which is only a maybe",
-        "Mid launch: M 6800 ft wind is southeast (135 degrees), which is not flyable",
+        "Mid launch: M 6800 ft wind is light southeast (135 degrees), the wrong direction",
     ]
     assert judge_day(date(2026, 12, 25), [GOOD, NO_DATA], LOOKOUT).reasons == []
 
@@ -447,7 +494,7 @@ def test_every_answer_carries_reasons():
     history = asyncio.run(forecaster.history(LOOKOUT, "2026-12-19", "2026-12-20", now=MORNING))
     for day in (report, *outlook.days, *history.days):
         assert bool(day.reasons) == (day.verdict != "flyable")
-    assert "HRRR 6800 ft wind is 28 mph, over the 15 mph limit" in report.reasons
+    assert "HRRR 6800 ft wind is strong northwest (296 degrees), the wrong direction" in report.reasons
     assert "limit" not in outlook.summary
 
 
@@ -565,11 +612,11 @@ def test_launch_is_spoken_only_when_it_narrows_things_down():
 
 def test_reasons_name_a_launch_only_when_they_differ():
     assert judge("lookout-golden", 270).reasons == [
-        "M surface wind is west (270 degrees), which is not flyable",
-        "M 6800 ft wind is west (270 degrees), which is not flyable",
+        "M surface wind is light west (270 degrees), the wrong direction",
+        "M 6800 ft wind is light west (270 degrees), the wrong direction",
     ]
     southeast = judge("lookout-golden", 140).reasons
-    assert "North launch: M surface wind is southeast (140 degrees), which is not flyable" in southeast
+    assert "North launch: M surface wind is light southeast (140 degrees), the wrong direction" in southeast
     assert "South launch: M surface wind is southeast (140 degrees), which is only a maybe" in southeast
 
 
@@ -1004,6 +1051,12 @@ def test_timeline_past_day():
     timeline = asyncio.run(make_forecaster().timeline(LOOKOUT, "2026-12-23", now=MORNING + timedelta(days=9)))
     assert timeline.date == "2026-12-23" and len(timeline.hours) == 9
     assert timeline.freshness == ""
+
+
+def test_timeline_hours_past_a_models_reach():
+    timeline = asyncio.run(make_forecaster().timeline(LOOKOUT, "2026-12-25", now=MORNING))
+    # Only one hour is the judged one, so the others can't be described as short of it.
+    assert {hour.winds["HRRR"] for hour in timeline.hours} == {"has no forecast for that time yet"}
 
 
 def test_timeline_survives_one_model_down():
