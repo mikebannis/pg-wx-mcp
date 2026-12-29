@@ -43,6 +43,14 @@ GUSTY_SPREAD_MPH = 7
 # Wind under the first is light, and over the second is strong.
 MEDIUM_MPH = 7
 STRONG_MPH = 15
+# The morning is before the first, and midday runs from there to the start of the last period.
+MIDDAY_START = 11
+# The last period starts later, and is called evening, when the sun sets at 6 PM or after.
+AFTERNOON_START, EVENING_START, EVENING_SUNSET = 14, 16, 18
+WHEN = {
+    "morning": "in the morning", "midday": "at midday",
+    "afternoon": "in the afternoon", "evening": "in the evening",
+}
 # Best to worst.
 VERDICTS = ("flyable", "maybe", "not flyable")
 FORECAST_DAYS = 5
@@ -147,7 +155,8 @@ class Site:
     :param longitude: Launch longitude in degrees.
     :param timezone: IANA timezone of the launch.
     :param altitude_ft: Altitude above sea level to report wind at, near launch height.
-    :param hour: Local hour (0-23) to report wind for.
+    :param hour: Local hour (0-23) the site is usually flown. When several hours are equally good,
+        the one nearest this is described. It never decides a verdict.
     :param launches: Places to take off from, most used first.
     :param max_mph: Sustained wind above this rules a day out. Gusts are reported, never judged.
     :param aloft_altitudes_ft: Altitudes above launch to report, lowest first.
@@ -232,7 +241,7 @@ BOULDER = Site(
     aloft_warning_directions=FRONT_RANGE_LEE,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/boulder---wonderland",
-    notes="Judged at noon, when the club says only advanced pilots should launch. Mornings and "
+    notes="The club says only advanced pilots should launch at midday. Mornings and "
     "late afternoons are gentler. Thunderstorms are common in flying season.",
 )
 
@@ -293,7 +302,7 @@ LOVELAND = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/loveland-pass",
-    notes="Judged at noon, but most often flown around sunset. The club says to consider it only "
+    notes="Most often flown around sunset. The club says to consider it only "
     "when winds aloft are very low.",
 )
 
@@ -337,7 +346,7 @@ GLENWOOD_LOOKOUT = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/glenwood---lookout-mtn",
-    notes="Not the Lookout Mountain in Golden. Judged at 4 PM, since the club favors late "
+    notes="Not the Lookout Mountain in Golden. The club favors late "
     "afternoon and evening. P3 and up. Thunderstorms are common after noon, and "
     "valley wind can cut an already long glide to the only landing zone.",
 )
@@ -380,7 +389,7 @@ BELLYACHE = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/bellyache",
-    notes="A morning site, judged at 9 AM. West wind usually mixes down by noon. Private "
+    notes="A morning site. West wind usually mixes down by noon. Private "
     "property, open only through the club's relationship with the landowner. Wind at "
     "the landing zone can be west when launch is east.",
 )
@@ -401,7 +410,7 @@ PEAK_6 = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/peak-6",
-    notes="Judged at 9 AM, since mornings are the usual time. Wind can build quickly by 10 "
+    notes="Mornings are the usual time. Wind can build quickly by 10 "
     "AM. High altitude. Check the club page for landing rules at the Far East lot.",
 )
 
@@ -421,7 +430,7 @@ GLENWOOD_RED = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/glenwood---red-mtn",
-    notes="Judged at 9 AM, since the club says it is usually best until about 10 AM. Access "
+    notes="The club says it is usually best until about 10 AM. Access "
     "is a private road, by the Glenwood Paragliding truck or on foot. Landing wind "
     "can switch without warning.",
 )
@@ -445,7 +454,7 @@ WILLIAMS = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/williams-peak",
-    notes="Judged at 4 PM and at Lower launch's 9,450 ft. Upper launch, at 10,400 ft, is "
+    notes="Judged at Lower launch's 9,450 ft. Upper launch, at 10,400 ft, is "
     "better early in the morning. West or northwest wind causes rotor at Upper. Best "
     "from April to October, when the road is dry. Don't fly if Green Mountain "
     "Reservoir has whitecaps.",
@@ -468,7 +477,7 @@ MT_VICTORIA = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/mt.-victoria",
-    notes="Judged at 9 AM, before the west wind usually takes over. The club says not to "
+    notes="Best in the morning, before the west wind usually takes over. The club says not to "
     "fly on strong north or south days because of rotor. West launch is only for "
     "pilots very experienced here. Steep hike up.",
 )
@@ -489,9 +498,8 @@ STOVEPIPE = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/stovepipe",
-    notes="Judged at 4 PM, which suits December to February. In summer the club says to "
-    "launch at 6 PM or later and strongly discourages midday, so this verdict is too "
-    "early in the day then. Launch leaves little room to abort.",
+    notes="In summer the club says to launch at 6 PM or later and strongly discourages "
+    "midday, whatever the verdict says. Launch leaves little room to abort.",
 )
 
 VILLA_GROVE = Site(
@@ -511,7 +519,7 @@ VILLA_GROVE = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=15,
     info_url="https://www.rmhpa.org/flying-sites/villa-grove",
-    notes="Judged at 10 AM. The club favors mornings or evenings in summer and early "
+    notes="The club favors mornings or evenings in summer and early "
     "afternoon in winter, and advises against midday paragliding in warm months. It "
     "wants wind at 18,000 ft below 5 to 15 mph. Needs a high-clearance 4WD road and a "
     "briefing from a local.",
@@ -534,7 +542,7 @@ THE_DUCK = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/the-duck",
-    notes="Judged at 3 PM. The club wants at least 5 mph, which the verdict doesn't check. "
+    notes="The club wants at least 5 mph, which the verdict doesn't check. "
     "It also needs sun all day. Landing on the shoreline works only when the lake is "
     "low, usually late summer and fall, and the club urges flying only then.",
 )
@@ -555,7 +563,7 @@ DOUGLAS_PASS = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/douglas-pass",
-    notes="Judged at 3 PM. Afternoons bring big air, and evenings are for ridge soaring. "
+    notes="Afternoons bring big air, and evenings are for ridge soaring. "
     "Private land used with permission. Landing wind can switch unexpectedly, "
     "especially in the evening.",
 )
@@ -576,7 +584,7 @@ OTTOS_RIDGE = Site(
     aloft_warning_directions=ANY_DIRECTION,
     aloft_warning_mph=20,
     info_url="https://www.rmhpa.org/flying-sites/otto's-ridge",
-    notes="Judged at 9 AM, since typical flying is dawn to late morning. The club lists "
+    notes="Typical flying is dawn to late morning. The club lists "
     "this site for information only and doesn't maintain it. Watch for vehicles in "
     "the open desert.",
 )
@@ -764,17 +772,48 @@ class LaunchOutlook:
 
 
 @dataclass(frozen=True)
+class PeriodOutlook:
+    """How part of a day looks. For today, hours that have passed are left out.
+
+    :param name: "morning", "midday", and "afternoon" or "evening" depending on when the sun sets.
+    :param start: First hour judged, HH:MM local.
+    :param end: Last hour judged, HH:MM local.
+    :param verdict: Its best hour's verdict: "flyable", "maybe", "not flyable" or "no data".
+    :param usable_hours: Hours that earn that verdict, HH:MM local. Empty unless flyable or maybe.
+    :param partial: Whether only some of its hours do.
+    :param summary: Phrase such as "flyable", "flyable 9 AM to 10 AM" or "strong west".
+    :param best_launches: Launches behind that verdict in any of those hours.
+    :param models_disagree: Whether the models disagree in any of those hours.
+    :param max_gust_mph: Strongest surface gust in those hours, or in the whole period if none.
+    """
+
+    name: str
+    start: str
+    end: str
+    verdict: str
+    usable_hours: list[str]
+    partial: bool
+    summary: str
+    best_launches: list[str] = field(default_factory=list)
+    models_disagree: bool = False
+    max_gust_mph: int | None = None
+
+
+@dataclass(frozen=True)
 class WindReport:
     """The full answer for one site and day.
 
     :param summary: Plain sentences suitable for reading aloud.
     :param site: Launch name.
-    :param valid_time: ISO local time the forecast is for.
+    :param valid_time: ISO local time of the hour described: one of the day's best, nearest to when
+        the site is usually flown.
     :param altitude_ft: Altitude above sea level in feet.
     :param winds: One entry per model.
     :param verdict: "flyable", "maybe" or "not flyable", or None if no model has data.
     :param reasons: Which model, height and limit kept the day from being flyable.
     :param launches: One entry per launch, or empty if no model has data.
+    :param periods: Each part of the day. `verdict` is the best of these; the other fields describe
+        the hour in `valid_time`.
     :param freshness: How old each model's numbers are and when newer ones are expected. Empty for
         past days.
     :param source: Credit for the data.
@@ -788,6 +827,7 @@ class WindReport:
     verdict: str | None = None
     reasons: list[str] = field(default_factory=list)
     launches: list[LaunchOutlook] = field(default_factory=list)
+    periods: list[PeriodOutlook] = field(default_factory=list)
     freshness: str = ""
     source: str = SOURCE
 
@@ -805,17 +845,19 @@ class Problem(NamedTuple):
 
 @dataclass(frozen=True)
 class DayOutlook:
-    """Whether one day looks flyable.
+    """Whether one day, or one hour of it, looks flyable.
 
     :param date: Local date, YYYY-MM-DD.
-    :param verdict: The best launch's verdict: "flyable", "maybe" or "not flyable".
+    :param verdict: The best launch's verdict at the best hour: "flyable", "maybe" or "not flyable".
     :param models_disagree: Whether one model rules out every launch with that verdict and another
         doesn't.
     :param winds: One entry per model.
     :param aloft_warning: Lowest wind above launch that meets the site's warning rule in any model,
-        or None. It doesn't change the verdict.
+        at any hour with the day's verdict, or None. It doesn't change the verdict.
     :param reasons: Which model, height and limit kept the day from being flyable.
     :param launches: One entry per launch.
+    :param hour: Local hour that the winds, reasons and launches describe, HH:MM.
+    :param periods: Each part of the day.
     """
 
     date: str
@@ -825,6 +867,8 @@ class DayOutlook:
     aloft_warning: Wind | None = None
     reasons: list[str] = field(default_factory=list)
     launches: list[LaunchOutlook] = field(default_factory=list)
+    hour: str | None = None
+    periods: list[PeriodOutlook] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -856,6 +900,10 @@ class BriefDay:
     :param aloft_warning: Lowest wind above launch that meets the site's warning rule, if any.
     :param reasons: Which model, height and limit kept the day from being flyable.
     :param best_launches: Launches behind a flyable or maybe verdict.
+    :param hour: Local hour that the winds, reasons and launches describe, HH:MM.
+    :param periods: Short phrase for each part of the day.
+    :param when: When a flyable or maybe verdict applies, such as "in the morning". Empty if it is
+        all day or never.
     """
 
     date: str
@@ -864,6 +912,9 @@ class BriefDay:
     aloft_warning: str | None = None
     reasons: list[str] = field(default_factory=list)
     best_launches: list[str] = field(default_factory=list)
+    hour: str | None = None
+    periods: dict[str, str] = field(default_factory=dict)
+    when: str = ""
 
 
 @dataclass(frozen=True)
@@ -890,7 +941,7 @@ class NearbySite:
     :param name: Launch name.
     :param distance_miles: Straight-line distance from the search point.
     :param altitude_ft: Launch altitude above sea level in feet.
-    :param hour: Local hour (0-23) that days are judged on.
+    :param hour: Local hour (0-23) the site is usually flown.
     :param days: One entry per day, soonest first. Empty if there is no forecast.
     :param stale: Whether any numbers are an old copy because the weather service is down.
     :param problem: Why there is no forecast, if there isn't one.
@@ -917,7 +968,7 @@ class Nearby:
     :param summary: Plain sentences suitable for reading aloud.
     :param sites: Sites found, nearest first.
     :param freshness: How old the numbers are at the nearest site with a forecast, for its first
-        day. Sites judged at other hours can use a different model run.
+        day. Other sites and hours can use a different model run.
     :param source: Credit for the data.
     """
 
@@ -1129,68 +1180,51 @@ def find_run(name: str, latest: ModelRun | None, target: datetime) -> RunTiming:
     )
 
 
-def find_launch_level(data: ModelData, site: Site, day: date, hour: int) -> Level | None:
-    """Find a model's wind at launch altitude for one hour.
-
-    :param data: Fetched data.
-    :param site: Launch and altitude of interest.
-    :param day: Local day of interest.
-    :param hour: Local hour (0-23).
-    :return: The wind, or None if the model has no forecast for that hour.
-    """
-    target = f"{day.isoformat()}T{hour:02d}:00"
-    times = data.forecast["hourly"]["time"]
-    if target not in times:
-        return None
-    profile = build_profile(data.forecast, times.index(target))
-    return interpolate(profile, site.altitude_ft / FEET_PER_METER)
-
-
-def describe_gap(data: ModelData, site: Site, day: date, judged_hour: bool) -> str:
+def describe_gap(data: ModelData, day: date, hour: int) -> str:
     """Say why a model has nothing for an hour.
 
     :param data: Fetched data that lacks that hour.
-    :param site: Launch, altitude and hour of interest.
     :param day: Local day of interest.
-    :param judged_hour: Whether the hour is the one the site is judged on.
+    :param hour: Local hour (0-23).
     :return: Phrase that follows the model's name.
     """
     if data.archived:
         return "has no data for that day"
-
-    def covers(hour: int) -> bool:
-        return find_launch_level(data, site, day, hour) is not None
-
-    last = next(filter(covers, reversed(range(24))), None) if judged_hour else None
-    # Hours on both sides mean a hole in the data, not a forecast that stops early.
-    if last is None or last > site.hour:
+    hourly = data.forecast["hourly"]
+    speeds = hourly.get(f"wind_speed_{SURFACE_HEIGHTS_M[0]}m", [])
+    covered = [
+        time_text[11:]
+        for time_text, speed in zip(hourly["time"], speeds)
+        if speed is not None and time_text.startswith(day.isoformat())
+    ]
+    # Later hours mean a hole in the data, not a forecast that stops early.
+    if not covered or covered[-1] > f"{hour:02d}:00":
         return "has no forecast for that time yet"
-    judged = say_time(f"{site.hour:02d}:00")
-    return f"reaches {say_time(f'{last:02d}:00')}, short of the {judged} hour this site is judged on"
+    return f"ends at {say_time(covered[-1])}"
 
 
-def read_wind(
-    name: str, data: ModelData | None, site: Site, day: date, judged_hour: bool = True
-) -> ModelWind:
+def read_wind(name: str, data: ModelData | None, site: Site, day: date) -> ModelWind:
     """Turn one model's raw data into an answer.
 
     :param name: Model name.
     :param data: Fetched data, or None if the fetch failed.
     :param site: Launch, altitude and hour of interest.
     :param day: Local day of interest.
-    :param judged_hour: Whether the site's hour is the one it is judged on, and not just one of many
-        in a timeline.
     :return: The model's winds, with `problem` set if there is no forecast.
     """
     if data is None:
         return ModelWind(name, problem="could not be reached")
 
-    launch = find_launch_level(data, site, day, site.hour)
-    if launch is None:
-        return ModelWind(name, problem=describe_gap(data, site, day, judged_hour))
+    no_forecast = ModelWind(name, problem=describe_gap(data, day, site.hour))
+    target = f"{day.isoformat()}T{site.hour:02d}:00"
     hourly = data.forecast["hourly"]
-    index = hourly["time"].index(f"{day.isoformat()}T{site.hour:02d}:00")
+    if target not in hourly["time"]:
+        return no_forecast
+    index = hourly["time"].index(target)
     profile = build_profile(data.forecast, index)
+    launch = interpolate(profile, site.altitude_ft / FEET_PER_METER)
+    if launch is None:
+        return no_forecast
 
     # The 10 m level can be missing on its own, so check that the lowest level really is it.
     has_surface = profile[0].height_m == data.forecast["elevation"] + SURFACE_HEIGHTS_M[0]
@@ -1294,13 +1328,21 @@ def describe_overall(winds: list[ModelWind]) -> str | None:
         phrase = f"{describe_strength(speed)} {compass_name(strongest.direction_deg, points=8)}"
     # Compare the gust with the surface wind, not the launch wind: both are at the same height,
     # so the gap shows gustiness rather than the change in wind with altitude.
-    gusty = any(
+    return f"{phrase}, gusty" if is_gusty(winds) else phrase
+
+
+def is_gusty(winds: list[ModelWind]) -> bool:
+    """Check whether any model's surface gusts stand well above its surface wind.
+
+    :param winds: One entry per model.
+    :return: Whether it is gusty.
+    """
+    return any(
         wind.surface
         and wind.surface_gust_mph is not None
         and wind.surface_gust_mph - wind.surface.speed_mph > GUSTY_SPREAD_MPH
         for wind in winds
     )
-    return f"{phrase}, gusty" if gusty else phrase
 
 
 def describe_model(wind: ModelWind) -> str:
@@ -1319,13 +1361,16 @@ def describe_model(wind: ModelWind) -> str:
     return ", ".join(parts)
 
 
-def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> str:
+def summarize(
+    site: Site, day: date, now: datetime, winds: list[ModelWind], outlook: DayOutlook | None
+) -> str:
     """Write the spoken answer, kept short because Siri reads all of it.
 
     :param site: Launch, altitude and hour of interest.
     :param day: Local day the forecast is for.
     :param now: Current local time at the launch.
     :param winds: One entry per model.
+    :param outlook: The day's outlook, or None if no model has data.
     :return: Plain sentences with no symbols a speech engine would stumble on.
     """
     days_out = (day - now.date()).days
@@ -1335,13 +1380,14 @@ def summarize(site: Site, day: date, now: datetime, winds: list[ModelWind]) -> s
     else:
         names = {-1: "Yesterday", 0: "Today", 1: "Tomorrow"}
         day_name = names.get(days_out, day.strftime("%A"))
-    hour = "noon" if site.hour == 12 else datetime(2000, 1, 1, site.hour).strftime("%-I %p")
+    hour = say_time(f"{site.hour:02d}:00")
     # The day stays in because the default switches at sunset, so it isn't always obvious.
     overall = describe_overall(winds)
     parts = [f"{day_name} at {hour}: {overall}." if overall else f"{day_name} at {hour}."]
-    if days_out < 0 and overall:
-        verdict = judge_day(day, winds, site).verdict
-        parts.insert(0, f"{day_name} was {'a maybe' if verdict == 'maybe' else verdict}.")
+    if outlook:
+        off = "not flyable: " if outlook.verdict == "not flyable" else ""
+        verb = "was" if days_out < 0 else "is"
+        parts.insert(0, f"{day_name} {verb} {off}{describe_periods(outlook.periods)}.")
     for wind in winds:
         name = SPOKEN_NAMES.get(wind.model, wind.model)
         if wind.launch is None:
@@ -1544,6 +1590,178 @@ def judge_day(day: date, winds: list[ModelWind], site: Site) -> DayOutlook:
     return DayOutlook(day.isoformat(), verdict, disagree, winds, warning, reasons, launches)
 
 
+def daylight_hours(
+    fetched: list[ModelData | None], site: Site, day: date, now: datetime
+) -> list[int]:
+    """List the hours of a day worth judging.
+
+    :param fetched: Data per model.
+    :param site: Site whose usual hour to fall back on.
+    :param day: Local day.
+    :param now: Current local time at the launch.
+    :return: Whole hours from sunrise to sunset, without today's past ones. Only the site's usual
+        hour if no model knows when the sun rises.
+    """
+    try:
+        sunrise, sunset = find_sun(fetched, day)
+    except ForecastError:
+        return [site.hour]
+    first = sunrise.hour + (sunrise.minute > 0)
+    if day == now.date():
+        first = max(first, now.hour)
+    return list(range(first, sunset.hour + 1))
+
+
+def split_day(hours: list[int], sunset_hour: int) -> list[tuple[str, list[int]]]:
+    """Divide a day into morning, midday, and afternoon or evening.
+
+    :param hours: Hours to divide, in order.
+    :param sunset_hour: Hour the sun sets in.
+    :return: Name and hours of each period that has any.
+    """
+    late = sunset_hour >= EVENING_SUNSET
+    last_start = EVENING_START if late else AFTERNOON_START
+    periods = (
+        ("morning", [hour for hour in hours if hour < MIDDAY_START]),
+        ("midday", [hour for hour in hours if MIDDAY_START <= hour < last_start]),
+        ("evening" if late else "afternoon", [hour for hour in hours if hour >= last_start]),
+    )
+    return [(name, chosen) for name, chosen in periods if chosen]
+
+
+def describe_off_period(outlooks: list[DayOutlook], site: Site) -> str:
+    """Name the wind that rules out part of a day.
+
+    :param outlooks: Outlook for each hour, none of them usable; at least one.
+    :param site: Site whose rules apply.
+    :return: Phrase such as "strong west", or "too windy from the east" if the direction could work.
+    """
+    winds = [
+        find_bad_wind(model, site) for hour in outlooks for model in hour.winds if model.launch
+    ]
+    names = Counter(compass_name(wind.direction_deg, points=8) for wind in winds)
+    direction = names.most_common(1)[0][0]
+    matching = [w for w in winds if compass_name(w.direction_deg, points=8) == direction]
+    strongest = max(matching, key=lambda wind: wind.speed_mph)
+    could_work = any(
+        in_arcs(strongest.direction_deg, launch.good_directions + launch.maybe_directions)
+        for launch in site.launches
+    )
+    if could_work and strongest.speed_mph > site.max_mph:
+        return f"too windy from the {direction}"
+    strength = describe_strength(strongest.speed_mph)
+    return direction if strength == "medium" else f"{strength} {direction}"
+
+
+def say_hours(hours: list[str]) -> str:
+    """Phrase a list of hours.
+
+    :param hours: At least one time, HH:MM, in order.
+    :return: Text such as "9 AM to 11 AM", "at 9 AM only" or "at 9 AM and 1 PM".
+    """
+    if len(hours) == 1:
+        return f"at {say_time(hours[0])} only"
+    if int(hours[-1][:2]) - int(hours[0][:2]) == len(hours) - 1:
+        return f"{say_time(hours[0])} to {say_time(hours[-1])}"
+    return f"at {join_words([say_time(hour) for hour in hours])}"
+
+
+def judge_period(
+    name: str, hours: list[int], by_hour: dict[int, DayOutlook], site: Site
+) -> PeriodOutlook:
+    """Judge part of a day by its best hours.
+
+    :param name: What to call it.
+    :param hours: Its hours; at least one.
+    :param by_hour: Outlook for each hour that a model covers.
+    :param site: Site whose rules apply.
+    :return: The period's outlook.
+    """
+    covered = {hour: by_hour[hour] for hour in hours if hour in by_hour}
+    start, end = f"{hours[0]:02d}:00", f"{hours[-1]:02d}:00"
+    if not covered:
+        return PeriodOutlook(name, start, end, "no data", [], False, "no data")
+    verdict = min((x.verdict for x in covered.values()), key=VERDICTS.index)
+    chosen = {hour: x for hour, x in covered.items() if x.verdict == verdict}
+    usable = [] if verdict == "not flyable" else [f"{hour:02d}:00" for hour in chosen]
+    partial = bool(usable) and len(usable) < len(hours)
+    if usable:
+        summary = "flyable" if verdict == "flyable" else "a maybe"
+        if partial:
+            summary += f" {say_hours(usable)}"
+        if any(is_gusty(x.winds) for x in chosen.values()):
+            summary += ", gusty"
+    else:
+        summary = describe_off_period(list(chosen.values()), site)
+    launches = {launch for x in chosen.values() for launch in best_launches(x)}
+    gusts = [
+        wind.surface_gust_mph
+        for x in chosen.values()
+        for wind in x.winds
+        if wind.surface_gust_mph is not None
+    ]
+    return PeriodOutlook(
+        name, start, end, verdict, usable, partial, summary,
+        [launch.name for launch in site.launches if launch.name in launches],
+        any(x.models_disagree for x in chosen.values()) and bool(usable),
+        max(gusts, default=None),
+    )
+
+
+def judge_whole_day(
+    day: date, fetched: list[ModelData | None], site: Site, now: datetime
+) -> DayOutlook | None:
+    """Judge every daylight hour of a day and take the best.
+
+    :param day: Local day.
+    :param fetched: Data per model in `MODELS` order.
+    :param site: Site whose rules apply.
+    :param now: Current local time at the launch.
+    :return: The outlook, detailing one of the best hours, or None if no model covers any hour.
+    """
+    hours = daylight_hours(fetched, site, day, now)
+    by_hour = {}
+    for hour in hours:
+        at_hour = replace(site, hour=hour)
+        winds = [read_wind(name, data, at_hour, day) for name, data in zip(MODELS, fetched)]
+        if any(wind.launch for wind in winds):
+            by_hour[hour] = judge_day(day, winds, site)
+    if not by_hour:
+        return None
+
+    verdict = min((x.verdict for x in by_hour.values()), key=VERDICTS.index)
+    best = [hour for hour, x in by_hour.items() if x.verdict == verdict]
+    detailed = min(best, key=lambda hour: abs(hour - site.hour))
+    warnings = [x.aloft_warning for hour, x in by_hour.items() if hour in best and x.aloft_warning]
+    return replace(
+        by_hour[detailed],
+        aloft_warning=min(warnings, key=lambda w: (w.altitude_ft, -w.speed_mph), default=None),
+        hour=f"{detailed:02d}:00",
+        periods=[judge_period(*period, by_hour, site) for period in split_day(hours, hours[-1])],
+    )
+
+
+def describe_periods(periods: list[PeriodOutlook]) -> str:
+    """Phrase how a day goes, such as "flyable in the morning and west in the afternoon".
+
+    :param periods: Parts of the day, in order; at least one.
+    :return: Phrase that follows "the day is".
+    """
+    words = {"flyable": "flyable", "maybe": "a maybe"}
+    groups: list[tuple[str, list[str]]] = []
+    for period in periods:
+        text = words.get(period.verdict, period.summary)
+        when = describe_when([period])
+        if groups and groups[-1][0] == text:
+            groups[-1][1].append(when)
+        else:
+            groups.append((text, [when]))
+    if len(groups) == 1 and len(periods) > 1 and not any(period.partial for period in periods):
+        rest = "all day" if periods[0].name == "morning" else "for the rest of the day"
+        return f"{groups[0][0]} {rest}"
+    return join_words([f"{text} {join_words(when)}" for text, when in groups])
+
+
 def best_launches(day: DayOutlook) -> list[str]:
     """Name the launches behind a day's verdict.
 
@@ -1625,7 +1843,11 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
     flyable = [day for day in days if day.verdict == "flyable"]
     maybe = [day for day in days if day.verdict == "maybe"]
     parts = []
-    if flyable:
+    # With one day to talk about, its own sentence below already says how it looks.
+    alone = len(flyable + maybe) == 1 and (flyable + maybe)[0].periods
+    if flyable and alone:
+        pass
+    elif flyable:
         verb = "is" if len(flyable) == 1 else "are"
         parts.append(sentence(f"{join_words([name(day) for day in flyable])} {verb} flyable"))
     elif len(days) == 1:
@@ -1633,13 +1855,17 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
     else:
         clearly = "clearly " if maybe else ""
         parts.append(f"None of the next {len(days)} days are {clearly}flyable.")
-    if maybe:
+    if maybe and not alone:
         verb = "is a maybe" if len(maybe) == 1 else "are maybes"
         parts.append(sentence(f"{join_words([name(day) for day in maybe])} {verb}"))
 
     for day in days:
         if day.verdict == "not flyable":
             continue
+        when = name(day)
+        if day.periods:
+            parts.append(sentence(f"{when} is {describe_periods(day.periods)}"))
+            when = f"{when} at {say_time(day.hour)}"
         ending = describe_launches(day, site)
         if day.aloft_warning:
             altitude = f"{day.aloft_warning.altitude_ft // 1000}k"
@@ -1650,7 +1876,7 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
                 f"{SPOKEN_NAMES.get(w.model, w.model)} {describe_flying_wind(w, site)}"
                 for w in usable
             ]
-            parts.append(sentence(f"{name(day)}, models disagree: {'; '.join(views)}{ending}"))
+            parts.append(sentence(f"{when}, models disagree: {'; '.join(views)}{ending}"))
         else:
             # Quote the windiest model, so a mild forecast never hides a strong one.
             windiest = max(
@@ -1662,7 +1888,7 @@ def summarize_outlook(days: list[DayOutlook], now: datetime, site: Site) -> str:
                 ),
             )
             wind = describe_flying_wind(windiest, site)
-            parts.append(sentence(f"{name(day)} is {wind}{ending}"))
+            parts.append(sentence(f"{when} is {wind}{ending}"))
     return " ".join(parts)
 
 
@@ -1673,6 +1899,9 @@ def brief_day(outlook: DayOutlook) -> BriefDay:
     :return: The same verdict with each model's wind as a short phrase.
     """
     aloft = outlook.aloft_warning
+    best = [period for period in outlook.periods if period.verdict == outlook.verdict]
+    everywhere = len(best) == len(outlook.periods) and not any(period.partial for period in best)
+    never = outlook.verdict == "not flyable"
     return BriefDay(
         outlook.date,
         outlook.verdict,
@@ -1680,7 +1909,23 @@ def brief_day(outlook: DayOutlook) -> BriefDay:
         f"{describe_wind(aloft)} at {aloft.altitude_ft}" if aloft else None,
         outlook.reasons,
         best_launches(outlook),
+        outlook.hour,
+        {period.name: period.summary for period in outlook.periods},
+        "" if everywhere or never else describe_when(best),
     )
+
+
+def describe_when(periods: list[PeriodOutlook]) -> str:
+    """Say which parts of the day some periods cover.
+
+    :param periods: Periods with the same verdict; at least one.
+    :return: Phrase such as "in the morning and for part of midday".
+    """
+    return join_words([
+        f"for part of {'' if period.name == 'midday' else 'the '}{period.name}"
+        if period.partial else WHEN[period.name]
+        for period in periods
+    ])
 
 
 def summarize_nearby(sites: list[NearbySite], radius_miles: float, today: date) -> str:
@@ -1695,7 +1940,12 @@ def summarize_nearby(sites: list[NearbySite], radius_miles: float, today: date) 
     parts = [f"{count} within {radius_miles:g} miles."]
     for day in sorted({day.date for site in sites for day in site.days}):
         names = {
-            verdict: [s.name for s in sites for d in s.days if (d.date, d.verdict) == (day, verdict)]
+            verdict: [
+                f"{s.name} {d.when}".strip()
+                for s in sites
+                for d in s.days
+                if (d.date, d.verdict) == (day, verdict)
+            ]
             for verdict in ("flyable", "maybe")
         }
         phrases = [
@@ -1706,7 +1956,7 @@ def summarize_nearby(sites: list[NearbySite], radius_miles: float, today: date) 
         if phrases:
             when = date.fromisoformat(day)
             name = {0: "Today", 1: "Tomorrow"}.get((when - today).days, when.strftime("%A"))
-            parts.append(f"{name}: {', '.join(phrases)}.")
+            parts.append(f"{name}: {'; '.join(phrases)}.")
             windy = [
                 s.name
                 for s in sites
@@ -1741,6 +1991,20 @@ def find_sun(fetched: list[ModelData | None], day: date) -> tuple[datetime, date
     raise ForecastError("The models have no forecast for that day yet.")
 
 
+def find_bad_wind(wind: ModelWind, site: Site) -> Wind:
+    """Find the wind that rules an hour out at every launch.
+
+    :param wind: One model's wind for an hour that isn't flyable.
+    :param site: Site whose rules apply.
+    :return: The surface wind, or the one at launch when only that is bad.
+    """
+    if wind.surface and all(
+        judge_wind(wind.surface, site, launch) == "not flyable" for launch in site.launches
+    ):
+        return wind.surface
+    return wind.launch
+
+
 def describe_bad_wind(wind: ModelWind, site: Site) -> str:
     """Name the wind that rules an hour out at every launch.
 
@@ -1748,11 +2012,8 @@ def describe_bad_wind(wind: ModelWind, site: Site) -> str:
     :param site: Site whose rules apply.
     :return: Phrase such as "west 8", or "west 8 at 6800" when only the wind at launch is bad.
     """
-    if wind.surface and all(
-        judge_wind(wind.surface, site, launch) == "not flyable" for launch in site.launches
-    ):
-        return describe_wind(wind.surface)
-    return f"{describe_wind(wind.launch)} at {wind.launch.altitude_ft}"
+    bad = find_bad_wind(wind, site)
+    return describe_wind(bad) + (f" at {bad.altitude_ft}" if bad is wind.launch else "")
 
 
 def find_windows(model: str, hours: list[tuple[str, ModelWind]], site: Site) -> ModelDay:
@@ -2092,11 +2353,12 @@ class Forecaster:
             snapshot = await self._snapshot(site, now)
             day = choose_day(requested_day, now, snapshot.sunset)
             fetched = snapshot.fetched
+        outlook = judge_whole_day(day, fetched, site, now)
+        if outlook:
+            site = replace(site, hour=int(outlook.hour[:2]))
         winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
-        has_data = any(wind.launch for wind in winds)
-        outlook = judge_day(day, winds, site) if has_data else None
         return WindReport(
-            summary=warn_if_stale(summarize(site, day, now, winds), winds),
+            summary=warn_if_stale(summarize(site, day, now, winds, outlook), winds),
             site=site.name,
             valid_time=datetime(
                 day.year, day.month, day.day, site.hour, tzinfo=now.tzinfo
@@ -2106,6 +2368,7 @@ class Forecaster:
             verdict=outlook.verdict if outlook else None,
             reasons=outlook.reasons if outlook else [],
             launches=outlook.launches if outlook else [],
+            periods=outlook.periods if outlook else [],
             freshness="" if day < now.date() else describe_freshness(day, now, winds),
         )
 
@@ -2121,13 +2384,11 @@ class Forecaster:
         days = []
         for offset in range(FORECAST_DAYS):
             day = first + timedelta(days=offset)
-            winds = [
-                read_wind(name, data, site, day) for name, data in zip(MODELS, snapshot.fetched)
-            ]
+            outlook = judge_whole_day(day, snapshot.fetched, site, snapshot.now)
             # RRFS reaches furthest, so in practice this stops where RRFS does.
-            if not any(wind.launch for wind in winds):
+            if outlook is None:
                 break
-            days.append(judge_day(day, winds, site))
+            days.append(outlook)
         if not days:
             raise ForecastError("The models have no forecast yet. Try again later.")
         winds = days[0].winds
@@ -2165,10 +2426,7 @@ class Forecaster:
             time_text = f"{hour:02d}:00"
             # Everything that reads or judges a wind goes by the site's hour.
             at_hour = replace(site, hour=hour)
-            winds = [
-                read_wind(name, data, at_hour, day, judged_hour=False)
-                for name, data in zip(MODELS, fetched)
-            ]
+            winds = [read_wind(name, data, at_hour, day) for name, data in zip(MODELS, fetched)]
             for wind in winds:
                 by_model[wind.model].append((time_text, wind))
             covered = any(wind.launch for wind in winds)
@@ -2293,16 +2551,18 @@ class Forecaster:
         if (last - first).days >= MAX_HISTORY_DAYS:
             raise ForecastError(f"I can look at up to {MAX_HISTORY_DAYS} days at a time.")
 
+        now = local_now(site, now)
         fetched = await self._past(site, first, last)
         days = []
         for offset in range((last - first).days + 1):
             day = first + timedelta(days=offset)
-            winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
-            if not any(wind.launch for wind in winds):
+            outlook = judge_whole_day(day, fetched, site, now)
+            if outlook is None:
+                winds = [read_wind(name, data, site, day) for name, data in zip(MODELS, fetched)]
                 phrases = {wind.model: wind.problem for wind in winds}
                 days.append(BriefDay(day.isoformat(), "no data", phrases))
                 continue
-            days.append(brief_day(judge_day(day, winds, site)))
+            days.append(brief_day(outlook))
 
         counts = Counter(day.verdict for day in days)
         verdicts = ("flyable", "maybe", "not flyable", "no data")
